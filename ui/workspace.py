@@ -213,6 +213,29 @@ def page_translate(project_id: str):
         with ui.column().classes("w-full p-4 gap-2"):
             segment_navigator.build(state)
             kg_search.build(state, deps)
+            # ---- Markdown formatting reference (expandable, same pattern as the
+            # reviewer pane's 'How to use this review pane' expansion).
+            with ui.expansion("Markdown formatting marks", icon="help_outline").classes("w-full").props("dense"):
+                with ui.column().classes("w-full").style("gap: 0.75rem; padding: 0.5rem 0;"):
+                    ui.label(
+                        "These marks can be typed in the TARGET field and render in the "
+                        "exported document on both pipelines (match-original-layout "
+                        "and restyle-academic). Footnote references only apply "
+                        "to book/academic projects."
+                    ).classes("text-xs opacity-70").style("line-height: 1.5;")
+                    ui.markdown(
+                        "| Mark | Renders as |\n"
+                        "|---|---|\n"
+                        "| `*italic*` | *italic* |\n"
+                        "| `**bold**` | **bold** |\n"
+                        "| `***bold italic***` | ***bold italic*** |\n"
+                        "| `^superscript^` | superscript (e.g. 1, 2, ordinals) |\n"
+                        "| `[display text](https://url)` | clickable hyperlink |\n"
+                        "| `[^1]` | footnote reference (book projects) |\n"
+                        "| `[^1]: footnote text` | footnote definition (own segment) |\n"
+                        "| `\\n` | soft line break |\n"
+                        "| `# Heading 1` / `## Heading 2` / `### Heading 3` | headings (book projects) |\n"
+                    ).classes("text-sm")
 
 
     with ui.column().classes("w-full items-center gap-0"):

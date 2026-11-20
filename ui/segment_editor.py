@@ -94,32 +94,6 @@ def _highlight_source(
     return "".join(parts)
 
 
-def _open_markdown_help() -> None:
-    """Cheatsheet of the markdown marks a translator can type in the
-    TARGET field and that render in the exported DOCX (both pipelines)."""
-    with ui.dialog() as dialog, ui.card().classes("min-w-[440px] max-w-[640px]"):
-        ui.label("Markdown in the target field").classes("text-lg font-bold mb-1")
-        ui.label(
-            "These marks render in the exported document on both pipelines "
-            "(match-original-layout and restyle-academic). Footnote references "
-            "are only meaningful in book/academic projects."
-        ).classes("text-caption opacity-70 mb-2")
-        ui.markdown(
-            "| Mark | Renders as |\n"
-            "|---|---|\n"
-            "| `*italic*` | *italic* |\n"
-            "| `**bold**` | **bold** |\n"
-            "| `***bold italic***` | ***bold italic*** |\n"
-            "| `^superscript^` | superscript (e.g. 1, 2, ordinals) |\n"
-            "| `[display text](https://url)` | clickable hyperlink |\n"
-            "| `[^1]` | footnote reference (book projects) |\n"
-            "| `[^1]: footnote text` | footnote definition (own segment) |\n"
-            "| `\\n` | soft line break |\n"
-            "| `# Heading 1` / `## Heading 2` / `### Heading 3` | headings (book projects) |\n"
-        ).classes("text-sm")
-        with ui.row().classes("w-full justify-end mt-3"):
-            ui.button("Close", on_click=dialog.close).props("flat")
-
 def build(state: WorkspaceState, deps: dict, on_confirm: Callable[[], None]) -> dict:
     tm = deps["tm"]
     glossary = deps["glossary"]
@@ -189,11 +163,7 @@ def build(state: WorkspaceState, deps: dict, on_confirm: Callable[[], None]) -> 
 
         # --- Target zone (flexes between min/max; scrolls internally) ---
         with ui.column().classes("w-full px-4 pt-2 pb-1 gap-1 shrink-0 no-wrap"):
-            with ui.row().classes("w-full items-center justify-between"):
-                ui.label("TARGET").classes("text-[9px] font-black tracking-[0.2em] uppercase opacity-50")
-                ui.button(icon="help_outline", on_click=_open_markdown_help).props(
-                    "flat round dense size=sm color=grey-6"
-                ).tooltip("Markdown formatting marks")
+            ui.label("TARGET").classes("text-[9px] font-black tracking-[0.2em] uppercase opacity-50")
             with ui.card().props("flat bordered").classes(
                 "target-zone w-full rounded-xl p-0"
             ):
