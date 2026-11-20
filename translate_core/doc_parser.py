@@ -55,6 +55,7 @@ except ImportError:
     HAS_DOCX = False
 
 
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _FOOTNOTES_REL_TYPE = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
@@ -864,6 +865,19 @@ class DocumentParser:
 
             tree = _safe_xml_parse(zf.open("word/document.xml"))
             root = tree.getroot()
+            # Build a r:id → target URL map from the document relationships
+            # so <w:hyperlink r:id="rIdN"> can be rendered as [display](url),
+            # mirroring the simple-pipeline's _docx_paragraph_to_markdown.
+            link_rels: Dict[str, str] = {}
+            rels_name = "word/_rels/document.xml.rels"
+            if rels_name in names:
+                rtree = _safe_xml_parse(zf.open(rels_name))
+                for rel in rtree.getroot():
+                    rid = rel.get("Id")
+                    rtype = rel.get("Type", "")
+                    target = rel.get("Target", "")
+                    if rid and "/hyperlink" in rtype and target:
+                        link_rels[rid] = target
 
         body = root.find(f"{{{_W_NS}}}body")
         if body is None:
@@ -894,16 +908,18 @@ class DocumentParser:
                 elif sv_lower.startswith("heading"):
                     heading_prefix = "### "
 
-            runs = para.findall(f"{{{_W_NS}}}r")
             para_text_parts: List[str] = []
 
-            for run in runs:
-                rPr = run.find(f"{{{_W_NS}}}rPr")
+            def _emit_run(r_el) -> None:
+                nonlocal note_counter
+                rPr = r_el.find(f"{{{_W_NS}}}rPr")
                 is_bold = rPr is not None and rPr.find(f"{{{_W_NS}}}b") is not None
                 is_italic = rPr is not None and rPr.find(f"{{{_W_NS}}}i") is not None
+                va = rPr.find(f"{{{_W_NS}}}vertAlign") if rPr is not None else None
+                is_sup = va is not None and va.get(f"{{{_W_NS}}}val") == "superscript"
 
-                fn_ref = run.find(f"{{{_W_NS}}}footnoteReference")
-                en_ref = run.find(f"{{{_W_NS}}}endnoteReference")
+                fn_ref = r_el.find(f"{{{_W_NS}}}footnoteReference")
+                en_ref = r_el.find(f"{{{_W_NS}}}endnoteReference")
                 if fn_ref is not None:
                     oid = fn_ref.get(f"{{{_W_NS}}}id")
                     if oid is not None:
@@ -913,7 +929,7 @@ class DocumentParser:
                             ref_map[key] = str(note_counter)
                             ref_order.append(key)
                         para_text_parts.append(f"[^{ref_map[key]}]")
-                    continue
+                    return
                 if en_ref is not None:
                     oid = en_ref.get(f"{{{_W_NS}}}id")
                     if oid is not None:
@@ -923,12 +939,11 @@ class DocumentParser:
                             ref_map[key] = str(note_counter)
                             ref_order.append(key)
                         para_text_parts.append(f"[^{ref_map[key]}]")
-                    continue
+                    return
 
-                t_el = run.find(f"{{{_W_NS}}}t")
-                tab_el = run.find(f"{{{_W_NS}}}tab")
-                br_el = run.find(f"{{{_W_NS}}}br")
-
+                t_el = r_el.find(f"{{{_W_NS}}}t")
+                tab_el = r_el.find(f"{{{_W_NS}}}tab")
+                br_el = r_el.find(f"{{{_W_NS}}}br")
                 text = ""
                 if t_el is not None and t_el.text:
                     text = t_el.text
@@ -936,10 +951,13 @@ class DocumentParser:
                     text += "\t"
                 if br_el is not None:
                     text += " "
-
                 if not text:
-                    continue
-
+                    return
+                # Superscript runs are wrapped in ^...^ so the restyled
+                # export renders them as real Word superscripts — same
+                # marker vocabulary the simple-pipeline parser emits.
+                if is_sup:
+                    text = f"^{text}^"
                 if is_bold and is_italic:
                     para_text_parts.append(f"***{text}***")
                 elif is_bold:
@@ -948,6 +966,34 @@ class DocumentParser:
                     para_text_parts.append(f"*{text}*")
                 else:
                     para_text_parts.append(text)
+
+            def _emit_hyperlink(h_el) -> None:
+                display = "".join(
+                    (t.text or "") for t in h_el.iter(f"{{{_W_NS}}}t")
+                )
+                rid = h_el.get(f"{{{_R_NS}}}id")
+                anchor = h_el.get(f"{{{_W_NS}}}anchor")
+                url = ""
+                if rid and rid in link_rels:
+                    url = link_rels[rid]
+                elif anchor:
+                    url = f"#{anchor}"
+                if url:
+                    para_text_parts.append(f"[{display}]({url})")
+                else:
+                    para_text_parts.append(display)
+
+            # Walk the paragraph's direct children in document order so
+            # runs and hyperlinks interleave correctly (findall(w:r) would
+            # skip <w:hyperlink>, dropping their display text — the same
+            # data loss _docx_paragraph_to_markdown repairs in the simple
+            # pipeline). pPr, bookmarkStart/End, proofErr, … are skipped.
+            for child in para:
+                tag = child.tag
+                if tag == f"{{{_W_NS}}}r":
+                    _emit_run(child)
+                elif tag == f"{{{_W_NS}}}hyperlink":
+                    _emit_hyperlink(child)
 
             line = heading_prefix + "".join(para_text_parts)
             if line.strip():
@@ -971,27 +1017,29 @@ class DocumentParser:
 
     def _add_md_runs(self, paragraph, text: str) -> None:
         """Split text on markdown emphasis markers and add runs with
-        italic/bold formatting. Plain spans get a normal run;
+        italic/bold formatting, plus ^superscript^ and [display](url)
+        hyperlinks within each span.
+
+        This mirrors compile_from_template's _emit_inline_runs so the
+        restyled academic export honours the same inline markers the
+        template-preserving export does — a translator can write
+        ``[text](url)`` or ``^1^`` in any project and it renders the
+        same regardless of pipeline. Plain spans get a normal run;
         *x* -> italic, **x** -> bold, ***x*** -> both."""
         if not HAS_DOCX:
             return
         assert docx is not None
-        spans = _MD_EMPHASIS_RE.split(text)
-        for span in spans:
+        for span in _MD_EMPHASIS_RE.split(text):
             if not span:
                 continue
             if span.startswith("***") and span.endswith("***"):
-                run = paragraph.add_run(span[3:-3])
-                run.bold = True
-                run.italic = True
+                self._emit_inline_runs(paragraph, span[3:-3], True, True, None)
             elif span.startswith("**") and span.endswith("**"):
-                run = paragraph.add_run(span[2:-2])
-                run.bold = True
+                self._emit_inline_runs(paragraph, span[2:-2], True, False, None)
             elif span.startswith("*") and span.endswith("*") and not span.startswith("**"):
-                run = paragraph.add_run(span[1:-1])
-                run.italic = True
+                self._emit_inline_runs(paragraph, span[1:-1], False, True, None)
             else:
-                paragraph.add_run(span)
+                self._emit_inline_runs(paragraph, span, False, False, None)
 
     def compile_to_designed_docx(
         self,
@@ -1241,31 +1289,24 @@ class DocumentParser:
 
     def _add_md_runs_sized(self, paragraph, text: str, size_pt: float) -> None:
         """Like _add_md_runs but sets an explicit font size on each run
-        (for block quotes that need a smaller size than Normal)."""
+        (for block quotes that need a smaller size than Normal). Also
+        renders ^superscript^ and [display](url) hyperlinks, mirroring
+        _add_md_runs / _emit_inline_runs."""
         if not HAS_DOCX:
             return
         assert docx is not None and Pt is not None
         _pt = Pt  # narrowed local for pyright
-        spans = _MD_EMPHASIS_RE.split(text)
-        for span in spans:
+        for span in _MD_EMPHASIS_RE.split(text):
             if not span:
                 continue
             if span.startswith("***") and span.endswith("***"):
-                run = paragraph.add_run(span[3:-3])
-                run.bold = True
-                run.italic = True
-                run.font.size = _pt(size_pt)
+                self._emit_inline_runs(paragraph, span[3:-3], True, True, None, size_pt=size_pt)
             elif span.startswith("**") and span.endswith("**"):
-                run = paragraph.add_run(span[2:-2])
-                run.bold = True
-                run.font.size = _pt(size_pt)
+                self._emit_inline_runs(paragraph, span[2:-2], True, False, None, size_pt=size_pt)
             elif span.startswith("*") and span.endswith("*") and not span.startswith("**"):
-                run = paragraph.add_run(span[1:-1])
-                run.italic = True
-                run.font.size = _pt(size_pt)
+                self._emit_inline_runs(paragraph, span[1:-1], False, True, None, size_pt=size_pt)
             else:
-                run = paragraph.add_run(span)
-                run.font.size = _pt(size_pt)
+                self._emit_inline_runs(paragraph, span, False, False, None, size_pt=size_pt)
 
     def compile_from_template(
         self,
@@ -1470,7 +1511,8 @@ class DocumentParser:
 
     @staticmethod
     def _emit_inline_runs(paragraph, text: str, bold: bool, italic: bool,
-                          rPr_base: Optional[Any]) -> None:
+                          rPr_base: Optional[Any],
+                          size_pt: float | None = None) -> None:
         """Emit runs for one emphasis span, handling ^superscript^,
         [display](url) and literal text (with ``\\n``→``<w:br/>``).
 
@@ -1502,6 +1544,8 @@ class DocumentParser:
                 va = OxmlElement("w:vertAlign")
                 va.set(qn("w:val"), "superscript")
                 rPr.append(va)
+            if size_pt is not None:
+                run.font.size = Pt(size_pt)
 
         def _add_link(display: str, url: str) -> None:
             from docx.opc.constants import RELATIONSHIP_TYPE as RT
@@ -1525,6 +1569,10 @@ class DocumentParser:
             color = OxmlElement("w:color")
             color.set(qn("w:val"), "0563C1")
             rPr.append(color)
+            if size_pt is not None:
+                sz = OxmlElement("w:sz")
+                sz.set(qn("w:val"), str(int(size_pt * 2)))
+                rPr.append(sz)
             r_el.append(rPr)
             t = OxmlElement("w:t")
             t.set(_XML_SPACE, "preserve")

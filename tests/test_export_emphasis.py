@@ -67,6 +67,34 @@ class TestExportEmphasis:
             f"Expected 'krepko' in bold runs, got: {bold_texts}"
         )
 
+    def test_body_link_and_superscript_rendered(self, tmp_path):
+        """compile_to_designed_docx renders [display](url) as a real Word
+        hyperlink and ^text^ as a real superscript — the same inline
+        markers the template-preserving (simple) export honours, so
+        translators can write URLs/superscripts in any pipeline."""
+        from docx.oxml.ns import qn
+        md_body = "See [MGLC](https://mglc.si) and ref^1^ here."
+        output = tmp_path / "test_link.docx"
+        parser = DocumentParser()
+        parser.compile_to_designed_docx(md_body, output)
+
+        d = docx.Document(str(output))
+        W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        # External hyperlink element present.
+        ext_links = [
+            h for h in d.element.body.findall(f".//{W}hyperlink")
+            if h.get(qn("r:id"))
+        ]
+        assert len(ext_links) >= 1, "Expected a real external hyperlink"
+        # Superscript run present.
+        sup = d.element.body.findall(f".//{W}r/{W}rPr/{W}vertAlign")
+        assert len(sup) >= 1, "Expected a real superscript run"
+        # No literal marker text leaked into runs.
+        for para in d.paragraphs:
+            for run in para.runs:
+                assert "[" not in (run.text or "")
+                assert "^" not in (run.text or "")
+
     def test_footnote_emphasis_rendered(self, tmp_path):
         """Emphasis in footnote text is rendered as real italic/bold in
         the injected footnotes.xml."""
