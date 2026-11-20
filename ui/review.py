@@ -918,6 +918,21 @@ def page_review_ext(review_id: str):
                     if proj_dir is not None:
                         template = proj_dir / f"{clone.get('original_project_id', '')}.docx"
                         if template.exists() and parser is not None:
+                            # Re-link paragraph indices if the project's
+                            # autosave stripped them — mirrors workspace's
+                            # _export_target_docx simple branch. Without this,
+                            # compile_from_template can't map translated text
+                            # onto the original DOCX layout. The merged review
+                            # segs are in-memory, so we mutate in place and do
+                            # NOT persist (no autosave).
+                            if not any("docx_para_idx" in s for s in segs):
+                                n_linked = parser.relink_docx_para_idx(template, segs)
+                                n_translated = sum(
+                                    1 for s in segs
+                                    if (s.get("reviewer_target") or s.get("target") or "").strip()
+                                )
+                                msg = f"Re-linked {n_linked}/{n_translated} segments to original layout"
+                                ui.notify(msg, type="warning" if n_linked < n_translated else "positive")
                             try:
                                 parser.compile_from_template(
                                     template, out, segs, comments_mode=comments_mode,
