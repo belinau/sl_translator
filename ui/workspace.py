@@ -743,7 +743,7 @@ def _open_relang_dialog(state, config, tm, projects_dir, client_store=None):
             "no change — its nodes carry no per-segment language tags."
         ).classes("text-caption opacity-70 mb-3")
 
-        with ui.row().classes("w-full items-center gap-3 mb-2"):
+        with ui.row().classes("w-full items-center mb-2").style("gap: 0.75rem"):
             ui.label("Current:").classes("text-sm opacity-70")
             ui.label(current).classes("text-sm font-bold")
         ui.label("Correct direction:").classes("text-sm")
@@ -802,9 +802,9 @@ def _open_relang_dialog(state, config, tm, projects_dir, client_store=None):
             # Reload the page so the top-bar label, rate, and TM band refresh.
             ui.navigate.to(f"/translate/{state.project_id}")
 
-        with ui.row().classes("w-full justify-end mt-2 gap-2"):
+        with ui.row().classes("w-full justify-end mt-2").style("gap: 0.5rem"):
             ui.button("Cancel", on_click=dialog.close).props("flat")
-            ui.button("Apply", on_click=_apply).props("color=positive unelevated")
+            ui.button("Apply", on_click=lambda: _apply()).props("color=positive unelevated")
     dialog.open()
 
 
