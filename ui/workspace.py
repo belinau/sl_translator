@@ -159,8 +159,19 @@ def page_translate(project_id: str):
                 _style_indicator = ui.label("").classes("text-xs opacity-60 px-2 py-1")
                 ui.item("Change house style…", on_click=lambda: _open_change_style_dialog(state, _style_indicator))
                 ui.item("Manage publisher styles…", on_click=lambda: _open_style_manager(state, _style_indicator))
+                ui.item("Reconfigure language direction…", on_click=lambda: _open_relang())
             from translate_core.publisher_styles import get_style_label
             _style_indicator.set_text(f"Style: {get_style_label(state.house_style)}")
+
+        def _open_relang():
+            # Construct the client store lazily so opening the dialog (rare)
+            # pays the decryption cost, not every page load.
+            try:
+                from translate_core.client_store import ClientStore
+                cs = ClientStore()
+            except Exception:
+                cs = None
+            _open_relang_dialog(state, config, tm, PROJECTS_DIR, client_store=cs)
 
     def _update_progress():
         p = state.progress()
@@ -676,6 +687,102 @@ def _ensure_project_container(kg, slug: str, title: str, project_type: str) -> N
         kg.add_source_text_node(slug, title=title, project_type=project_type)
     ensure_agent(kg, "Urban Belina", role="translator")
     kg.link_translated_by(slug, "urban-belina")
+
+# ---------------------------------------------------------------------------
+# Reconfigure language direction dialog (module-level; called from top bar)
+# ---------------------------------------------------------------------------
+def _open_relang_dialog(state, config, tm, projects_dir, client_store=None):
+    """Dialog to fix a project that was loaded under the wrong language pair.
+
+    Lets the translator pick the correct ``src->tgt`` direction, then rewrites
+    the project JSON, retags this project's TUs in the working TMX so the
+    ``xml:lang`` markings match the actual text languages, recomputes the
+    cached billing rate for the new direction, and reloads the in-memory TM.
+    A page reload then picks up the corrected ``state.lang_pair`` and rate.
+    """
+    from translate_core.project_relang import reconfigure_project_direction
+
+    pair_options = [
+        f"{p['source']}->{p['target']}" for p in getattr(config, "LANG_PAIRS", [])
+    ]
+    current = state.lang_pair
+    # Pre-select the opposite direction — the common mistake is a swapped pair.
+    default = next((p for p in pair_options if p != current), current)
+
+    with ui.dialog() as dialog, ui.card().classes("min-w-[520px]"):
+        ui.label("Reconfigure language direction").classes("text-lg font-bold mb-1")
+        ui.label(
+            "Use this when the project was loaded with the wrong source/target "
+            "direction. It rewrites the project's language pair, retags this "
+            "project's segments in the working Translation Memory so the "
+            "xml:lang markings match the actual text languages, and recomputes "
+            "the billing rate for the new direction. The Knowledge Graph needs "
+            "no change — its nodes carry no per-segment language tags."
+        ).classes("text-caption opacity-70 mb-3")
+
+        with ui.row().classes("w-full items-center gap-3 mb-2"):
+            ui.label("Current:").classes("text-sm opacity-70")
+            ui.label(current).classes("text-sm font-bold")
+        ui.label("Correct direction:").classes("text-sm")
+        pair_select = ui.select(
+            pair_options, value=default
+        ).props("outlined dense").classes("w-full mb-3")
+
+        warn = ui.label("").classes("text-caption text-amber-500 mb-2")
+
+        def _update_warn(_=None):
+            new = pair_select.value
+            if new == current:
+                warn.set_text("The selected direction is the same as the current one — nothing to change.")
+            else:
+                warn.set_text(
+                    f"Will change {current} → {new} and retag this project's "
+                    "segments in the working TM. This cannot be undone from the UI."
+                )
+
+        pair_select.on("update:model-value", _update_warn)
+        _update_warn()
+
+        def _apply():
+            new = pair_select.value
+            if not new or new == current:
+                ui.notify("Select a different direction to apply.", type="warning")
+                return
+            try:
+                report = reconfigure_project_direction(
+                    state.project_id,
+                    new,
+                    projects_dir,
+                    config.TM_DIR / "working.tmx",
+                    client_store=client_store,
+                )
+            except Exception as e:
+                log.exception("reconfigure_project_direction failed")
+                ui.notify(f"Reconfigure failed: {e}", type="negative")
+                return
+            # Reflect the change in the live workspace state immediately.
+            state.lang_pair = report.new_lang_pair
+            # Refresh the in-memory TM so lookups use the retagged pairs.
+            if tm is not None:
+                try:
+                    tm.reload()
+                except Exception as e:
+                    log.warning(f"TM reload after relang: {e}")
+            msg = (
+                f"Direction set to {report.new_lang_pair}; "
+                f"{report.tm_tus_retaged} TM segment(s) retagged"
+            )
+            if report.billing_rate is not None:
+                msg += f"; rate {report.billing_rate:g} EUR/{report.new_lang_pair.split('->')[1].upper()}"
+            ui.notify(msg, type="positive")
+            dialog.close()
+            # Reload the page so the top-bar label, rate, and TM band refresh.
+            ui.navigate.to(f"/translate/{state.project_id}")
+
+        with ui.row().classes("w-full justify-end mt-2 gap-2"):
+            ui.button("Cancel", on_click=dialog.close).props("flat")
+            ui.button("Apply", on_click=_apply).props("color=positive unelevated")
+    dialog.open()
 
 
 # ---------------------------------------------------------------------------

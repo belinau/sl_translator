@@ -202,8 +202,28 @@ class TranslationMemory:
         # editor-side contract (test_translation_memory_entries_remain_in_natural_load_order).
         for i, entry in enumerate(merged):
             entry["raw_index"] = i
-
         self.entries = merged
+
+    def reload(self) -> None:
+        """Drop all in-memory state and re-read every ``.tmx`` in ``tm_dir``.
+
+        Used after an external edit to the working TMX (notably the project
+        language-direction reconfigure tool, which swaps ``xml:lang`` tags on
+        retagged TUs) so fuzzy / concordance / prefix lookups reflect the
+        corrected language markings without an app restart.
+        """
+        self._entries_by_pair.clear()
+        self.entries = []
+        self._oriented.clear()
+        with self._index_lock:
+            self._src_low = []
+            self._tgt_low = []
+            self._inv = {}
+            self._inv_tokens = []
+            self._fuzzy_sources = []
+            self._fuzzy_ids = []
+            self._indexed_len = 0
+        self._load_all()
 
     def _sync_index(self) -> None:
         """Index any ``self.entries`` tail not yet covered.
