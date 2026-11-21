@@ -42,11 +42,11 @@ parser.add_argument("--prefix", default="kg_canvas_", help="Output filename pref
 args = parser.parse_args()
 
 # Load DB Path. The live KG is the SQLite store at data/knowledge.sqlite
-# (written by KnowledgeGraph, which auto-migrates the legacy JSON
-# data/knowledge.db once). We load via KnowledgeGraph so the visualiser
-# always reflects the live KG the workspace writes to — NOT the stale
-# legacy JSON backup. An explicit --kg-path that points at a JSON file
-# is still read directly (back-compat for one-off exports).
+# (written by KnowledgeGraph). The visualiser reads it directly with
+# stdlib sqlite3 so it stays standalone — importing KnowledgeGraph
+# would pull translate_core/__init__ → doc_parser → markitdown, a heavy
+# dependency the visualiser must not require. An explicit --kg-path
+# that points at a JSON file is still read directly (back-compat).
 if args.kg_path:
     kg_path = pathlib.Path(args.kg_path)
 else:
@@ -67,13 +67,24 @@ if args.kg_path and kg_path.suffix in (".json", ".db") and not kg_path.with_suff
     ALL_NODES = raw_data.get("nodes", [])
     ALL_EDGES = raw_data.get("edges", [])
 else:
-    # Live SQLite KG (default). Load through the canonical reader so the
-    # visualiser sees exactly what the workspace writes.
-    from translate_core.knowledge_graph import KnowledgeGraph
-    _kg = KnowledgeGraph(db_path=kg_path)
-    ALL_NODES = [dict(d) for _, d in _kg.G.nodes(data=True)]
-    ALL_EDGES = [{"source": u, "target": v, **dict(d)} for u, v, d in _kg.G.edges(data=True)]
-    del _kg
+    # Live SQLite KG (default). Read directly with stdlib sqlite3 — no
+    # translate_core import, so the visualiser stays a standalone script.
+    import sqlite3 as _sqlite3
+    _conn = _sqlite3.connect(str(kg_path))
+    _conn.row_factory = _sqlite3.Row
+    ALL_NODES = []
+    for _r in _conn.execute("SELECT id, type, attrs FROM nodes"):
+        _nd = json.loads(_r["attrs"]) if _r["attrs"] else {}
+        _nd["id"] = _r["id"]
+        _nd["type"] = _r["type"]
+        ALL_NODES.append(_nd)
+    ALL_EDGES = []
+    for _r in _conn.execute("SELECT source, target, attrs FROM edges"):
+        _ed = json.loads(_r["attrs"]) if _r["attrs"] else {}
+        _ed["source"] = _r["source"]
+        _ed["target"] = _r["target"]
+        ALL_EDGES.append(_ed)
+    _conn.close()
 
 node_by_id = {n["id"]: n for n in ALL_NODES}
 
