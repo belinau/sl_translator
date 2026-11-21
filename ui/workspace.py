@@ -21,6 +21,7 @@ from . import intel_panel, kg_search, predictions, segment_editor, segment_navig
 from .state import WorkspaceState, request_kg_save
 from translate_core.entity_extraction.ingest_helpers import ensure_agent
 from translate_core.entity_extraction.pending_queue import append_pending
+from translate_core import comments as cm
 # Segment types excluded from concept promotion (noun-chunk noise). They still
 # save to TM and run citation extraction. Defined at module level so tests and
 # importers can reference the same vocabulary without loading the page function.
