@@ -162,7 +162,7 @@ sl_translator/
 ├── process_document_pair.py          # CLI: Bilingual document-pair pipeline
 ├── ingest_book_footnotes.py          # CLI: Footnote ingestion into KG
 ├── ingest_book_bibliography.py       # CLI: Bibliography ingestion into KG
-├── visualise_kg.py                   # 6-view HTML5 Canvas KG visualizer
+├── visualise_kg.py                   # 7-view HTML5 Canvas KG visualizer (incl. Kafer focus)
 ├── kg_editor_ui.py                   # (DELETED — replaced by ui/kg_editor/)
 │
 ├── translate_core/                   # Core library
@@ -308,13 +308,16 @@ python scripts/ingest_personal_bibliography.py data/personal\ bibliography/bibli
 ### Visualize the Knowledge Graph
 
 ```bash
-python visualise_kg.py                        # All 6 views
+python visualise_kg.py                        # All 7 views
 python visualise_kg.py --limit 5000           # More nodes
 python visualise_kg.py --lang en              # Filter terms by language
 python visualise_kg.py --out-dir ./output     # Custom output directory
 ```
 
-Opens 6 HTML files with interactive D3.js force-directed graphs.
+Opens 7 HTML files with interactive D3.js force-directed graphs. View 7
+(`kg_canvas_kafer_focus.html`) centers on the Kafer "Feminist, Queer, Crip"
+working file — all concepts, references, agents and bilingual terms collected
+from the book.
 
 ### Curate the Knowledge Graph
 

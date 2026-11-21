@@ -318,6 +318,135 @@ def parse_smol_response(raw: str) -> list[dict]:
                 start = -1
     return entities
 
+# ── Batched extraction (several segments per Ollama call) ────────────────────
+# A reference plus its discussion can span multiple consecutive apparatus
+# segments. Sending them in one call lets the model see the whole reference
+# instead of three fragmentary calls. Each entity is tagged with the
+# seg_idx it came from so per-segment ingest + cited_in wiring still works.
+
+EXTRACT_PROMPT_BATCH_TEMPLATE = """\
+Container origin: {origin}
+Container work (if known): {container}
+
+Segments (extract entities for EACH segment; the others are context that
+helps you read the full reference):
+{segments_block}
+
+Identify every named entity and theoretical concept in EACH segment. For each,
+output one JSON object with a "seg_idx" integer field naming which segment
+(by the [seg N] label above) the entity was found in. Schemas (omit any
+field you cannot fill from that segment):
+
+agent_person:
+  {{"kind":"agent_person","seg_idx":<int>,
+    "name_orig":"<name as written in that segment's SOURCE>",
+    "name_translation":"<name as written in that segment's TARGET, if it differs>",
+    "role":"<one of: {roles}>"}}
+
+institution:
+  {{"kind":"institution","seg_idx":<int>,
+    "name_orig":"<name in that segment's SOURCE>",
+    "name_translation":"<name in that segment's TARGET, if it differs>",
+    "kind_value":"<one of: {inst_kinds}>",
+    "city":"<city if mentioned>"}}
+
+cited_work:
+  {{"kind":"cited_work","seg_idx":<int>,
+    "author":"<original-language author name>",
+    "title_orig":"<title in original language of the work>",
+    "title_translation":"<title in the translation language, if visible>",
+    "orig_lang":"<two-letter code: en|sl|de|fr|...>",
+    "translation_lang":"<two-letter code or null>",
+    "year":<int or null>,
+    "project_type":"<one of: {proj_types}>",
+    "original_pub":{{"publisher":"...","city":"...","year":<int>}},
+    "pages":"<page range if cited>"}}
+
+concept:
+  {{"kind":"concept","seg_idx":<int>,
+    "label_orig":"<concept term in that segment's SOURCE>",
+    "label_translation":"<concept term in that segment's TARGET>",
+    "orig_lang":"<two-letter code>",
+    "translation_lang":"<two-letter code>",
+    "domain":"<one of: {concept_domains}>",
+    "originating_author":"<author who introduced this concept, if mentioned>",
+    "source_work_title":"<title of the work where the concept was first introduced, if mentioned>",
+    "source_work_year":<int or null>,
+    "evidence_span":"<EXACT verbatim substring of that segment's SOURCE or TARGET>"}}
+
+Rules:
+- Only output entities ACTUALLY MENTIONED in each segment; tag each with its seg_idx.
+- For concepts: only emit if the segment explicitly attributes the concept to an
+  author or quotes it from a named work. The evidence_span MUST be a verbatim
+  copy of a phrase that occurs in that segment's text.
+- For bilingual fields: fill BOTH name_orig/name_translation when both name the
+  same entity.
+- cited_work: container_work_id will be filled by the downstream pipeline; you do
+  not need to emit it.
+- Reply with: {{"entities":[<objects>]}}
+
+Start your response with: {{"entities":["""
+
+
+def format_extract_prompt_batch(
+    segments: list[dict],
+    origin: str,
+    container_work_id: str = "",
+) -> str:
+    """Format a batched prompt for several segments in one Ollama call.
+
+    ``segments`` is a list of ``{"seg_idx": int, "src": str, "tgt": str}``. The
+    source/target language pair is inferred from ``origin`` (same detector as
+    the single-segment path) and emitted once for the whole batch.
+    """
+    src_lang, tgt_lang = _detect_source_lang(origin)
+    src_lang_label = src_lang.upper() if src_lang else "??"
+    tgt_lang_label = tgt_lang.upper() if tgt_lang else "??"
+    lines = []
+    for s in segments:
+        lines.append(
+            f"[seg {s['seg_idx']}] SOURCE ({src_lang_label}): {str(s.get('src',''))[:1000]}\n"
+            f"[seg {s['seg_idx']}] TARGET ({tgt_lang_label}): {str(s.get('tgt',''))[:1000]}"
+        )
+    return EXTRACT_PROMPT_BATCH_TEMPLATE.format(
+        origin=origin,
+        container=container_work_id or "(unknown — body text)",
+        segments_block="\n".join(lines),
+        roles=", ".join(sorted(VALID_AGENT_ROLES)),
+        inst_kinds=", ".join(sorted(VALID_INSTITUTION_KINDS)),
+        proj_types=", ".join(sorted(VALID_CITED_PROJECT_TYPES)),
+        concept_domains=", ".join(sorted(VALID_CONCEPT_DOMAINS)),
+    )
+
+
+def parse_smol_response_batch(raw: str) -> list[tuple[int, list[dict]]]:
+    """Parse a batched smol response into per-segment entity lists.
+
+    Returns ``[(seg_idx, [entity, ...]), ...]``. Entities without a usable
+    ``seg_idx`` are returned under seg_idx ``-1`` so the caller can decide
+    whether to drop them or attribute them heuristically.
+    """
+    entities = parse_smol_response(raw)
+    by_seg: dict[int, list[dict]] = {}
+    for e in entities:
+        try:
+            idx = int(e.get("seg_idx", -1))
+        except (TypeError, ValueError):
+            idx = -1
+        by_seg.setdefault(idx, []).append(e)
+    # Preserve the order of seg_idx values as first seen.
+    ordered: list[tuple[int, list[dict]]] = []
+    seen: set[int] = set()
+    for e in entities:
+        try:
+            idx = int(e.get("seg_idx", -1))
+        except (TypeError, ValueError):
+            idx = -1
+        if idx not in seen:
+            seen.add(idx)
+            ordered.append((idx, by_seg.get(idx, [])))
+    return ordered
+
 
 # ── Record builders (ontology-compliant) ──────────────────────────────────────
 

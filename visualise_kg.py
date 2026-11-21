@@ -1,6 +1,6 @@
 # visualise_kg.py
 #
-# Generates FOUR premium, high-performance HTML5 Canvas-based visualizations.
+# Generates SEVEN premium, high-performance HTML5 Canvas-based visualizations.
 # Optimized for portrait displays with floating spatial headers, collapsing
 # physics drawers, and bottom-third metadata inspector panels.
 #
@@ -8,6 +8,10 @@
 #   2. kg_canvas_terms.html        - Clean bilingual term dictionary mapping
 #   3. kg_canvas_agents_works.html - Sleek Agent & Works Cited mapping
 #   4. kg_canvas_artworks.html     - Artworks, Performances & Their Creators
+#   5. kg_canvas_lineage_concepts.html - Concepts grouped by intellectual tradition
+#   6. kg_canvas_lineage_works.html    - Works + agents grouped by lineage
+#   7. kg_canvas_kafer_focus.html      - Kafer "Feminist, Queer, Crip" working-file focus
+#
 #
 #
 
@@ -18,6 +22,7 @@ import math
 import pathlib
 import re
 import sys
+import unicodedata
 from collections import Counter, defaultdict
 from typing import Dict, List, Set, Tuple
 
@@ -36,28 +41,40 @@ parser.add_argument("--prefix", default="kg_canvas_", help="Output filename pref
 
 args = parser.parse_args()
 
-# Load DB Path
+# Load DB Path. The live KG is the SQLite store at data/knowledge.sqlite
+# (written by KnowledgeGraph, which auto-migrates the legacy JSON
+# data/knowledge.db once). We load via KnowledgeGraph so the visualiser
+# always reflects the live KG the workspace writes to — NOT the stale
+# legacy JSON backup. An explicit --kg-path that points at a JSON file
+# is still read directly (back-compat for one-off exports).
 if args.kg_path:
     kg_path = pathlib.Path(args.kg_path)
 else:
-    try:
-        import config
-        kg_path = pathlib.Path(config.KG_DB_PATH)
-    except ImportError:
-        kg_path = pathlib.Path("data/knowledge_graph.json")
+    kg_path = pathlib.Path("data/knowledge.sqlite")
 
 if not kg_path.exists():
-    log.error(f"Database file not found at: {kg_path}")
+    log.error(f"Database file not found at {kg_path}")
     sys.exit(1)
 
-try:
-    raw_data = json.loads(kg_path.read_text(encoding="utf-8"))
-except Exception as e:
-    log.error(f"Failed to read or parse KG: {e}")
-    sys.exit(1)
+if args.kg_path and kg_path.suffix in (".json", ".db") and not kg_path.with_suffix(".sqlite").exists():
+    # Explicit legacy JSON path with no migrated SQLite sibling — read JSON
+    # directly so we don't trigger a migration as a side effect of visualising.
+    try:
+        raw_data = json.loads(kg_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        log.error(f"Failed to read or parse KG: {e}")
+        sys.exit(1)
+    ALL_NODES = raw_data.get("nodes", [])
+    ALL_EDGES = raw_data.get("edges", [])
+else:
+    # Live SQLite KG (default). Load through the canonical reader so the
+    # visualiser sees exactly what the workspace writes.
+    from translate_core.knowledge_graph import KnowledgeGraph
+    _kg = KnowledgeGraph(db_path=kg_path)
+    ALL_NODES = [dict(d) for _, d in _kg.G.nodes(data=True)]
+    ALL_EDGES = [{"source": u, "target": v, **dict(d)} for u, v, d in _kg.G.edges(data=True)]
+    del _kg
 
-ALL_NODES = raw_data.get("nodes", [])
-ALL_EDGES = raw_data.get("edges", [])
 node_by_id = {n["id"]: n for n in ALL_NODES}
 
 log.info(f"Loaded {len(ALL_NODES)} nodes and {len(ALL_EDGES)} edges.")
@@ -994,6 +1011,240 @@ for e in v6_edges_pruned:
     })
 available_lineages_v6 = sorted({n.get("label", "") for n in lineage_hub_nodes_v6.values()})
 log.info(f"  Result View 6: {len(d3_nodes_v6)} nodes ({len(lineage_hub_nodes_v6)} lineage hubs), {len(d3_edges_v6)} edges.")
+# ===========================================================================
+# VIEW 7 PROCESSING: Kafer "Feminist, Queer, Crip" Working-File Focus
+# ===========================================================================
+log.info("Processing View 7: Kafer 'Feminist, Queer, Crip' working-file focus...")
+# V7 gathers every KG node collected from the Kafer working file
+# (data/projects/9f6cbcc5.json — "Feminist, Queer, Crip" by Alison Kafer).
+# Seed = the two Kafer source_text nodes + the curated Kafer concepts in
+# data/kafer_concept_extractions.json (the authoritative list of concepts
+# extracted from the book). Growth is a directed, layered traversal — NOT a
+# symmetric BFS — so co-author cascades don't pull in the whole graph:
+#   Kafer source ──written_by──▶ author (Alison Kafer)
+#   Kafer PDF    ──translated_by──▶ translator (Urban Belina)
+#   Kafer PDF    ◀──instantiated_in── mappings ──has_mapping/maps_to──▶ EN/SL terms
+#   curated concept ──attributed_to──▶ theorist agents
+#   curated concept ──rhizomatic──▶ curated concept  (within-curated only)
+#   cited work ──cited_in──▶ Kafer container  (the references, ontology §3.2)
+#   cited work ──written_by──▶ its author; ──published_by──▶ its publisher
+#   cited work ──cited_in──▶ other cited works (1 hop, no recurse)
+# Theorist agents are kept (concepts are from the book) but we do NOT pull in
+# every work they wrote — only works actually cited_in the Kafer container.
+# Translation mappings are collapsed into translates_to term edges (mirrors
+# V2). Each Kafer term and each curated concept is also anchored to the Kafer
+# PDF source via a projected instantiated_in / appears_in edge so both
+# clusters stay visually rooted in the book.
+V7_KAFER_SOURCES = {
+    "source:feminist-queer-crip-alison-kafer-pdf",
+    "source:alison-kafer-feminist-queer-crip",
+}
+V7_KAFER_PDF = "source:feminist-queer-crip-alison-kafer-pdf"
+V7_ALLOWED_TYPES = {"source_text", "agent", "institution", "concept", "term"}
+V7_RHIZOMATIC = {"extends", "critiques", "redefines", "reappropriates", "related_to"}
+V7_DIRECT_RELATIONS = {
+    "written_by", "translated_by", "published_by", "cited_in", "attributed_to",
+} | V7_RHIZOMATIC
+
+def _v7_slugify(text: str) -> str:
+    """Local copy of _slugify (O-2) — keeps visualise_kg.py dependency-free."""
+    nfkd = unicodedata.normalize("NFKD", text)
+    s = "".join(c for c in nfkd if not unicodedata.combining(c))
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", s).strip("-").lower()
+    return s[:80] if s else "unknown"
+
+# --- curated Kafer concepts from the extraction file ---
+v7_curated: Set[str] = set()
+kafer_extractions_path = kg_path.parent / "kafer_concept_extractions.json"
+if kafer_extractions_path.exists():
+    try:
+        _kafer_entries = json.loads(kafer_extractions_path.read_text(encoding="utf-8"))
+    except Exception as _e:
+        log.warning(f"  Could not parse {kafer_extractions_path.name}: {_e}")
+        _kafer_entries = []
+    _kafer_labels: Set[str] = set()
+    for _entry in _kafer_entries:
+        for _ent in _entry.get("entities", []):
+            _lo = (_ent.get("label_orig") or "").strip()
+            _lt = (_ent.get("label_translation") or "").strip()
+            if _lo:
+                _kafer_labels.add(_lo)
+            if _lt:
+                _kafer_labels.add(_lt)
+    v7_curated = {f"concept:{_v7_slugify(l)}" for l in _kafer_labels}
+else:
+    log.warning(f"  {kafer_extractions_path.name} not found — V7 has no curated concepts.")
+
+# --- directed out-adjacency by relation ---
+v7_out: Dict[str, Dict[str, List[str]]] = defaultdict(lambda: defaultdict(list))
+for e in ALL_EDGES:
+    v7_out[e["source"]][e["relation"]].append(e["target"])
+
+# --- Kafer terms via mappings instantiated_in the Kafer PDF ---
+v7_kafer_mappings = {
+    m for m, texts in mapping_texts.items()
+    if any(t in V7_KAFER_SOURCES for t in texts)
+}
+v7_terms: Set[str] = set()
+for _m in v7_kafer_mappings:
+    _src = mapping_sources.get(_m)
+    _tgt = mapping_targets.get(_m)
+    if _src:
+        v7_terms.add(_src)
+    if _tgt:
+        v7_terms.add(_tgt)
+
+# --- reference works: cited_in → Kafer container (the designed mechanism) ---
+# A work is a Kafer reference iff it has a cited_in edge into either Kafer
+# source node (ontology §3.2). This replaces an earlier transitive
+# "all works by theorist X" expansion that pulled in works Kafer never
+# actually cites. We follow the ontology's citation linkage directly.
+v7_ref_works: Set[str] = set()
+for e in ALL_EDGES:
+    if e["relation"] == "cited_in" and e["target"] in V7_KAFER_SOURCES:
+        if node_by_id.get(e["source"], {}).get("type") == "source_text":
+            v7_ref_works.add(e["source"])
+# 1-hop cited_in among reference works (a citation between two cited works)
+_v7_cited_extra: Set[str] = set()
+for _w in v7_ref_works:
+    _v7_cited_extra |= set(v7_out[_w].get("cited_in", []))
+v7_ref_works |= {c for c in _v7_cited_extra
+                 if node_by_id.get(c, {}).get("type") == "source_text"}
+
+# --- agents: Kafer author + translator, theorists (curated concepts), and
+# authors of the reference works. We deliberately do NOT pull in every
+# work by a theorist — only works actually cited_in the Kafer container. ---
+v7_agents: Set[str] = set()
+for _k in V7_KAFER_SOURCES:
+    v7_agents |= set(v7_out[_k].get("written_by", []))
+    v7_agents |= set(v7_out[_k].get("translated_by", []))
+for _c in v7_curated:
+    v7_agents |= set(v7_out[_c].get("attributed_to", []))
+for _w in v7_ref_works:
+    v7_agents |= set(v7_out[_w].get("written_by", []))
+
+# --- publishers of the reference works ---
+v7_institutions: Set[str] = set()
+for _w in v7_ref_works:
+    v7_institutions |= set(v7_out[_w].get("published_by", []))
+# --- assemble node id set (curated concepts restricted to extant concept nodes) ---
+_all_concept_ids = {n["id"] for n in ALL_NODES if n.get("type") == "concept"}
+v7_curated &= _all_concept_ids
+v7_ids: Set[str] = (V7_KAFER_SOURCES | v7_curated | v7_terms
+                    | v7_agents | v7_ref_works | v7_institutions)
+v7_ids = {i for i in v7_ids
+          if i in node_by_id and node_by_id[i].get("type") in V7_ALLOWED_TYPES}
+
+# --- edges ---
+v7_edges_dict: Dict[Tuple[str, str, str], Dict] = {}
+def add_v7_edge(s: str, t: str, rel: str, **kwargs):
+    if not s or not t or s == t or s not in v7_ids or t not in v7_ids:
+        return
+    key = (s, t, rel)
+    if key not in v7_edges_dict:
+        v7_edges_dict[key] = {"source": s, "target": t, "relation": rel, **kwargs}
+
+# direct KG relations between in-view nodes (rhizomatic kept within curated set)
+for e in ALL_EDGES:
+    rel = e.get("relation")
+    if rel not in V7_DIRECT_RELATIONS or e["source"] not in v7_ids or e["target"] not in v7_ids:
+        continue
+    if rel in V7_RHIZOMATIC and not (e["source"] in v7_curated and e["target"] in v7_curated):
+        continue
+    add_v7_edge(e["source"], e["target"], rel,
+                confidence=e.get("confidence", 0.5), verified=e.get("verified", False))
+# collapsed translation mappings → translates_to term edges
+for _m in v7_kafer_mappings:
+    _src = mapping_sources.get(_m)
+    _tgt = mapping_targets.get(_m)
+    _mn = mapping_nodes.get(_m, {})
+    if _src and _tgt:
+        add_v7_edge(_src, _tgt, "translates_to",
+                    confidence=_mn.get("confidence", 0.5),
+                    verified=_mn.get("verified", False),
+                    lineage=_mn.get("lineage", "kafer"))
+# anchor each Kafer term to the PDF (projected instantiated_in)
+for _t in v7_terms:
+    add_v7_edge(_t, V7_KAFER_PDF, "instantiated_in",
+                confidence=1.0, verified=True, lineage="kafer")
+# anchor each curated concept to the PDF (projected appears_in)
+for _c in v7_curated:
+    add_v7_edge(_c, V7_KAFER_PDF, "appears_in",
+                confidence=1.0, verified=True, lineage="kafer")
+
+v7_edges_raw = list(v7_edges_dict.values())
+v7_nodes_raw = [node_by_id[i] for i in v7_ids]
+v7_nodes_pruned, v7_edges_pruned = prune_subgraph(v7_nodes_raw, v7_edges_raw, args.limit)
+
+degree_v7 = Counter()
+for e in v7_edges_pruned:
+    degree_v7[e["source"]] += 1
+    degree_v7[e["target"]] += 1
+
+def _v7_label(n: Dict) -> str:
+    nt = n.get("type")
+    if nt == "term":
+        return n.get("display_form") or n.get("term") or n.get("label") or n["id"]
+    if nt == "concept":
+        return n.get("label") or n.get("label_orig") or n["id"]
+    if nt == "agent":
+        return n.get("name") or n["id"]
+    if nt == "source_text":
+        return n.get("title") or n.get("title_en") or n["id"]
+    if nt == "institution":
+        return n.get("name") or n.get("label") or n["id"]
+    return n.get("label") or n["id"]
+
+def _v7_color(n: Dict) -> str:
+    nt = n.get("type")
+    if nt == "term":
+        return PALETTE.get("term_en" if n.get("lang") == "en" else "term_sl", PALETTE["term"])
+    return PALETTE.get(nt, "#64748b")
+
+d3_nodes_v7 = []
+for n in v7_nodes_pruned:
+    nt = n.get("type")
+    if nt == "concept":
+        size = max(8, min(26, 8 + math.log1p(degree_v7[n["id"]]) * 3.5))
+    elif nt == "term":
+        size = max(5, min(18, 5 + math.log1p(n.get("frequency", 1)) * 2.5))
+    elif nt == "source_text":
+        size = max(7, min(24, 7 + math.log1p(degree_v7[n["id"]]) * 3.0))
+    elif nt == "agent":
+        size = max(7, min(22, 7 + math.log1p(degree_v7[n["id"]]) * 3.0))
+    else:
+        size = max(6, min(16, 6 + math.log1p(degree_v7[n["id"]]) * 2.5))
+    d3_nodes_v7.append({
+        "id": n["id"],
+        "label": _v7_label(n),
+        "type": nt,
+        "lang": n.get("lang", ""),
+        "freq": n.get("frequency", 1),
+        "domain": n.get("domain", ""),
+        "definition": n.get("definition", ""),
+        "role": n.get("role", ""),
+        "all_roles": n.get("all_roles", []),
+        "kind": n.get("kind", ""),
+        "project_type": n.get("project_type", ""),
+        "color": _v7_color(n),
+        "size": size,
+        "verified": n.get("verified", False),
+        "connections": degree_v7[n["id"]],
+    })
+
+d3_edges_v7 = []
+for e in v7_edges_pruned:
+    d3_edges_v7.append({
+        "source": e["source"],
+        "target": e["target"],
+        "relation": e["relation"],
+        "confidence": e.get("confidence", 0.5),
+        "verified": e.get("verified", False),
+        "lineage": e.get("lineage", ""),
+    })
+
+available_lineages_v7 = sorted(set(e.get("lineage", "") for e in d3_edges_v7 if e.get("lineage")))
+log.info(f"  Result View 7: {len(d3_nodes_v7)} nodes, {len(d3_edges_v7)} edges (Kafer focus).")
 # Dynamic D3.js Output Templates (Pure CSS/JS replacement strategy)
 # ---------------------------------------------------------------------------
 LEGEND_V1 = [
@@ -1051,6 +1302,23 @@ LEGEND_V6 = [
     {"type": "dot", "color": PALETTE["agent"], "label": "Agent (Author / Translator / ...)"},
     {"type": "line", "color": PALETTE["source_text"], "dashed": False, "label": "Work ∈ Lineage (work_in_lineage)"},
     {"type": "line", "color": PALETTE["agent"], "dashed": False, "label": "Agent ∈ Lineage (agent_in_lineage)"},
+]
+LEGEND_V7 = [
+    {"type": "dot", "color": PALETTE["source_text"], "label": "Source Text (Kafer book + cited works)"},
+    {"type": "dot", "color": PALETTE["agent"], "label": "Agent (Author / Translator / Theorist)"},
+    {"type": "dot", "color": PALETTE["institution"], "label": "Institution (Publisher)"},
+    {"type": "dot", "color": PALETTE["concept"], "label": "Concept (curated from Kafer)"},
+    {"type": "dot", "color": PALETTE["term_en"], "label": "English Term"},
+    {"type": "dot", "color": PALETTE["term_sl"], "label": "Slovenian Term"},
+    {"type": "line", "color": EDGE_COLORS["written_by"], "dashed": False, "label": "Written By"},
+    {"type": "line", "color": EDGE_COLORS["translated_by"], "dashed": False, "label": "Translated By"},
+    {"type": "line", "color": EDGE_COLORS["published_by"], "dashed": False, "label": "Published By"},
+    {"type": "line", "color": EDGE_COLORS["cited_in"], "dashed": True, "label": "Cited In"},
+    {"type": "line", "color": EDGE_COLORS["attributed_to"], "dashed": False, "label": "Attributed To (concept → theorist)"},
+    {"type": "line", "color": EDGE_COLORS["critiques"], "dashed": True, "label": "Rhizomatic concept link"},
+    {"type": "line", "color": EDGE_COLORS["instantiated_in"], "dashed": True, "label": "Term appears in Kafer (projected)"},
+    {"type": "line", "color": EDGE_COLORS["appears_in"], "dashed": True, "label": "Concept appears in Kafer (projected)"},
+    {"type": "line", "color": EDGE_COLORS["translates_to"], "dashed": False, "label": "Translation EN ↔ SL"},
 ]
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -1835,12 +2103,18 @@ view6_html = _render_view(
     "Translated works and agents grouped by lineage (mapping-count weighted)",
     "#fbbf24", d3_nodes_v6, d3_edges_v6, LEGEND_V6, available_lineages_v6,
 )
+view7_html = _render_view(
+    "Kafer Working-File Focus View",
+    "Feminist, Queer, Crip — concepts, references, agents & terms collected from the book",
+    PALETTE["concept"], d3_nodes_v7, d3_edges_v7, LEGEND_V7, available_lineages_v7,
+)
 dest_v1 = out_dir / f"{args.prefix}provenance.html"
 dest_v2 = out_dir / f"{args.prefix}terms.html"
 dest_v3 = out_dir / f"{args.prefix}agents_works.html"
 dest_v4 = out_dir / f"{args.prefix}artworks.html"
 dest_v5 = out_dir / f"{args.prefix}lineage_concepts.html"
 dest_v6 = out_dir / f"{args.prefix}lineage_works.html"
+dest_v7 = out_dir / f"{args.prefix}kafer_focus.html"
 try:
     dest_v1.write_text(view1_html, encoding="utf-8")
     dest_v2.write_text(view2_html, encoding="utf-8")
@@ -1848,13 +2122,15 @@ try:
     dest_v4.write_text(view4_html, encoding="utf-8")
     dest_v5.write_text(view5_html, encoding="utf-8")
     dest_v6.write_text(view6_html, encoding="utf-8")
-    log.info("\nGenerated SIX canvas visualizations successfully:")
+    dest_v7.write_text(view7_html, encoding="utf-8")
+    log.info("\nGenerated SEVEN canvas visualizations successfully:")
     log.info(f"  - V1 Provenance:        {dest_v1.resolve()}")
     log.info(f"  - V2 Bilingual Terms:   {dest_v2.resolve()}")
     log.info(f"  - V3 Agents & Works:    {dest_v3.resolve()}")
     log.info(f"  - V4 Artworks:          {dest_v4.resolve()}")
     log.info(f"  - V5 Lineage→Concepts:  {dest_v5.resolve()}")
     log.info(f"  - V6 Lineage→Works:     {dest_v6.resolve()}")
+    log.info(f"  - V7 Kafer Focus:       {dest_v7.resolve()}")
 except Exception as e:
     log.error(f"Failed to write HTML output files: {e}")
     sys.exit(1)

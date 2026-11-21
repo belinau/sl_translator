@@ -20,7 +20,7 @@ from nicegui import background_tasks, ui
 from . import intel_panel, kg_search, predictions, segment_editor, segment_navigator, settings as ui_settings, target_search
 from .state import WorkspaceState, request_kg_save
 from translate_core.entity_extraction.ingest_helpers import ensure_agent
-from translate_core import comments as cm
+from translate_core.entity_extraction.pending_queue import append_pending
 # Segment types excluded from concept promotion (noun-chunk noise). They still
 # save to TM and run citation extraction. Defined at module level so tests and
 # importers can reference the same vocabulary without loading the page function.
@@ -330,23 +330,42 @@ def page_translate(project_id: str):
             # Live smol entity extraction runs for every segment. Apparatus
             # segments now have a correct ``type`` in ``segments_meta`` so
             # collect_from_editor_segment formats them as citation snippets.
-            if kg is not None and getattr(config, "SMOL_LIVE_EXTRACTION", False):
-                try:
-                    from translate_core.citation_collector import (
-                        collect_from_editor_segment,
-                        extract_and_ingest,
+            live_on = getattr(config, "SMOL_LIVE_EXTRACTION", False)
+            if kg is not None:
+                # Build the snippet once for both the live and deferred paths.
+                from translate_core.citation_collector import (
+                    collect_from_editor_segment,
+                    extract_and_ingest,
+                )
+                from translate_core.entity_extraction.extracted_cache import (
+                    lookup as _extracted_lookup,
+                    record as _extracted_record,
+                )
+                snippet = collect_from_editor_segment(
+                    segment_text=seg["source"],
+                    segments_meta_entry=seg_meta or {},
+                    project_id=state.project_id,
+                    container_work_id=_proj_slug,
+                    target_text=seg["target"],
+                    lang_pair=f"{src}-{tgt}",
+                )
+                if snippet is None:
+                    # By-design drop (empty or short reference like "Ibid., p. 3").
+                    # Not a failure — do not queue for replay.
+                    log.warning("CONFIRM_DEBUG snippet=None src=%r", seg["source"][:60])
+                elif _extracted_lookup(
+                    snippet.origin, snippet.segment_idx,
+                    seg["source"], seg["target"],
+                ):
+                    # Already extracted with unchanged text — skip the LLM call
+                    # entirely. Editing the segment changes the content_hash, so
+                    # a re-edit + re-confirm re-extracts (desired).
+                    log.warning(
+                        "CONFIRM_DEBUG already-extracted skip origin=%s seg=%s",
+                        snippet.origin, snippet.segment_idx,
                     )
-                    snippet = collect_from_editor_segment(
-                        segment_text=seg["source"],
-                        segments_meta_entry=seg_meta or {},
-                        project_id=state.project_id,
-                        container_work_id=_proj_slug,
-                        target_text=seg["target"],
-                        lang_pair=f"{src}-{tgt}",
-                    )
-                    if snippet is None:
-                        log.warning("CONFIRM_DEBUG snippet=None src=%r", seg["source"][:60])
-                    else:
+                elif live_on:
+                    try:
                         report = await loop.run_in_executor(
                             None,
                             lambda: extract_and_ingest([snippet], kg),
@@ -363,14 +382,52 @@ def page_translate(project_id: str):
                                     f"{report.queued} queued for review",
                                     type="positive",
                                 )
-                        _needs_kg_save = True
-                except Exception as e:
-                    log.warning(f"promote_pair entity extraction: {e}")
-            else:
-                log.warning(
-                    "CONFIRM_DEBUG skipped (kg=%s live=%s)",
-                    kg is not None, getattr(config, "SMOL_LIVE_EXTRACTION", False),
-                )
+                            _needs_kg_save = True
+                        # Reachable = extractor did not return None (errors == 0),
+                        # including the legitimate "ran, found 0 entities" case.
+                        # Record so we never re-call the LLM for this unchanged segment.
+                        if report.errors == 0:
+                            _extracted_record(
+                                snippet.origin, snippet.segment_idx,
+                                seg["source"], seg["target"],
+                                written=report.written, queued=report.queued,
+                            )
+                        else:
+                            # Model unavailable — queue for replay instead of dropping.
+                            append_pending(
+                                origin=snippet.origin,
+                                seg_idx=snippet.segment_idx,
+                                container_work_id=snippet.container_work_id or _proj_slug,
+                                src=seg["source"],
+                                tgt=seg["target"],
+                                fmt=snippet.format,
+                                lang_pair=f"{src}-{tgt}",
+                                reason="smol_unavailable",
+                            )
+                            with state.client:
+                                ui.notify(
+                                    "Entity extraction deferred — model unavailable. "
+                                    "Run `run_entity_extraction.py --replay-pending` to fill in later.",
+                                    type="warning",
+                                )
+                    except Exception as e:
+                        log.warning(f"promote_pair entity extraction: {e}")
+                else:
+                    # Live extraction disabled AND not yet in the cache — queue for
+                    # replay (the cache skip above did not fire for unextracted text).
+                    append_pending(
+                        origin=snippet.origin,
+                        seg_idx=snippet.segment_idx,
+                        container_work_id=snippet.container_work_id or _proj_slug,
+                        src=seg["source"],
+                        tgt=seg["target"],
+                        fmt=snippet.format,
+                        lang_pair=f"{src}-{tgt}",
+                        reason="live_extraction_disabled",
+                    )
+                    log.warning(
+                        "CONFIRM_DEBUG skipped (live=False) — queued for replay",
+                    )
             # Single coalesced save with a generous debounce so the 50MB
             # serialize-and-write doesn't fire while the user is mid-keystroke
             # on the next segment. Multiple confirms within the window collapse

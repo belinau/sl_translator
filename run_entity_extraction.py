@@ -52,7 +52,16 @@ from translate_core.kg_ingest_entities import (
     dedup_records,
     write_to_kg,
 )
-
+from translate_core.citation_collector import (
+    CitationSnippet,
+    extract_and_ingest,
+)
+from translate_core.entity_extraction.citation_types import detect_style
+from translate_core.entity_extraction.pending_queue import (
+    load_pending,
+    remove_pending,
+)
+from translate_core.knowledge_graph import KnowledgeGraph
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
 SEGMENTS_EXPORT_PATH = Path("data/smold_segments_for_extraction.json")
@@ -408,6 +417,146 @@ def _build_preview(
             out.append("")
     return "\n".join(out)
 
+# ── Phase C: Replay the live-extraction pending queue ────────────────────────
+
+def replay_pending(args) -> None:
+    """Drain data/extraction_pending.jsonl through extract_and_ingest.
+
+    Each pending entry carries the bilingual pair + container_work_id captured
+    at confirm time when the smol model was unavailable (or live extraction
+    was disabled). We rebuild a CitationSnippet and run the same
+    extract_and_ingest → write_to_kg chokepoint the live path uses, so
+    cited_in / written_by / published_by edges are wired identically.
+
+    Successful entries (extractor reachable: written>0 OR queued>0 OR
+    extracted>0 with errors==0) are removed from the queue. Entries that
+    still error (model down again) stay queued for the next replay.
+    """
+    entries = load_pending()
+    if args.replay_limit:
+        entries = entries[: args.replay_limit]
+        log.info(f"  (--replay-limit: processing first {len(entries)} of the queue)")
+    if not entries:
+        log.info("No pending extraction entries to replay.")
+        return
+    log.info(f"Replaying {len(entries)} pending extraction entries …")
+
+    kg = KnowledgeGraph(db_path=args.kg_path) if args.kg_path else KnowledgeGraph()
+    nodes_before = kg.G.number_of_nodes()
+    edges_before = kg.G.number_of_edges()
+
+    done_keys: set[str] = set()
+    total_written = 0
+    total_queued = 0
+    still_failing = 0
+
+    from translate_core.entity_extraction.extracted_cache import (
+        lookup as _extracted_lookup,
+        record as _extracted_record,
+    )
+    from translate_core.citation_collector import (
+        group_adjacent_apparatus,
+        extract_and_ingest_batch,
+    )
+
+    # 1. Drop already-extracted entries (Fix B) before paying for any LLM call.
+    skipped_cached = 0
+    pending: list[dict] = []
+    for e in entries:
+        try:
+            if _extracted_lookup(e["origin"], int(e.get("seg_idx", 0)),
+                              e["src"], e.get("tgt") or ""):
+                done_keys.add(e["_key"])
+                skipped_cached += 1
+                continue
+        except Exception as _ce:
+            log.warning(f"  cache lookup failed: {_ce} — will extract")
+        pending.append(e)
+    if skipped_cached:
+        log.info(f"  {skipped_cached} already extracted — skipped")
+
+    # 2. Build snippets for the remaining pending entries, paired with their
+    #    queue entries so we can drain/keep per entry after the batched call.
+    pairs: list[tuple[CitationSnippet, dict]] = []
+    for e in pending:
+        pairs.append((CitationSnippet(
+            text=e["src"],
+            origin=e["origin"],
+            segment_idx=int(e.get("seg_idx", 0)),
+            format=e.get("format", "body"),
+            style_hint=detect_style(e["src"]),
+            container_work_id=e.get("container_work_id") or None,
+            target_text=e.get("tgt") or None,
+        ), e))
+    entry_by_snip = {id(s): e for s, e in pairs}
+
+    # 3. Group adjacent apparatus so a multi-segment reference is sent to
+    #    the model in one Ollama call (Fix C). Groups are capped at 8.
+    groups = group_adjacent_apparatus([s for s, _ in pairs])
+
+    if args.dry_run:
+        for gi, g in enumerate(groups, 1):
+            log.info(f"  [dry-run group {gi}/{len(groups)}] {len(g)} segment(s): "
+                     f"{g[0].origin} segs={[s.segment_idx for s in g]}")
+        log.info("[dry-run] No KG writes, no queue changes.")
+        return
+
+    # 4. Extract each group through the batched chokepoint (one Ollama call
+    #    per group → all-or-nothing, so drain/keep maps cleanly per entry).
+    for gi, g in enumerate(groups, 1):
+        g_entries = [entry_by_snip[id(s)] for s in g]
+        try:
+            report = extract_and_ingest_batch(g, kg)
+        except Exception as ex:
+            log.warning(f"  [group {gi}/{len(groups)}] EXCEPTION {ex}")
+            still_failing += len(g_entries)
+            continue
+        if report.errors > 0 and not report.written and not report.queued:
+            # Model unavailable for this whole group — leave all its entries in queue.
+            still_failing += len(g_entries)
+            log.warning(
+                f"  [group {gi}/{len(groups)}] {len(g_entries)} segment(s) "
+                f"still unavailable (errors={report.errors}) — left in queue"
+            )
+            continue
+        # Reachable (errors == 0, including "ran, found 0 entities"): record
+        # every segment in the group into the cache + drain all entries.
+        for s in g:
+            e = entry_by_snip[id(s)]
+            done_keys.add(e["_key"])
+            if report.errors == 0:
+                try:
+                    _extracted_record(
+                        e["origin"], int(e.get("seg_idx", 0)),
+                        e["src"], e.get("tgt") or "",
+                        written=report.written, queued=report.queued,
+                    )
+                except Exception as _ce:
+                    log.warning(f"  cache record failed: {_ce}")
+        total_written += report.written
+        total_queued += report.queued
+        log.info(
+            f"  [group {gi}/{len(groups)}] {len(g)} segment(s) "
+            f"fmt={g[0].format} written={report.written} queued={report.queued} dropped={report.dropped}"
+        )
+
+    if args.dry_run:
+        log.info("[dry-run] No KG writes, no queue changes.")
+        return
+
+    removed = remove_pending(done_keys) if done_keys else 0
+    kg.save()
+    log.info(
+        f"\nReplay complete: written={total_written} queued={total_queued} "
+        f"drained={removed} still_failing={still_failing}"
+    )
+    log.info(f"  KG nodes: {nodes_before} → {kg.G.number_of_nodes()} "
+             f"(+{kg.G.number_of_nodes() - nodes_before})")
+    log.info(f"  KG edges: {edges_before} → {kg.G.number_of_edges()} "
+             f"(+{kg.G.number_of_edges() - edges_before})")
+    if still_failing:
+        log.warning(f"  {still_failing} entries remain pending (model still down). Re-run when Ollama is back.")
+
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 
@@ -426,6 +575,14 @@ def main():
                         help="Skip the bilingual title_sl fill pass.")
     parser.add_argument("--limit", type=int, default=None,
                         help="Fire-test: process only the first N entries of the (filtered) TM.")
+    parser.add_argument("--replay-pending", action="store_true",
+                        help="Phase C: drain data/extraction_pending.jsonl — re-run live smol "
+                             "extraction on segments that failed at confirm time (model was down) "
+                             "or were queued while SMOL_LIVE_EXTRACTION was off. Wires cited_in / "
+                             "written_by / published_by exactly as the live path. Combine with "
+                             "--dry-run to preview without writing.")
+    parser.add_argument("--replay-limit", type=int, default=None,
+                        help="--replay-pending: process only the first N pending entries.")
 
     # Two-phase pipeline
     parser.add_argument("--export-segments", action="store_true",
@@ -443,6 +600,11 @@ def main():
                              "without contaminating the live KG.")
     args = parser.parse_args()
 
+    # Phase C: replay the pending queue — independent of the TM-based phases,
+    # short-circuit before any TM loading.
+    if args.replay_pending:
+        replay_pending(args)
+        return
     # Gate: must pick exactly one of export/ingest
     if not args.export_segments and not args.ingest_extractions:
         # Default: export segments (first phase)

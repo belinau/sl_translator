@@ -20,7 +20,13 @@ import logging
 import re
 import urllib.request
 
-from .smol_extractor import SYSTEM_PROMPT, format_extract_prompt, parse_smol_response
+from .smol_extractor import (
+    SYSTEM_PROMPT,
+    format_extract_prompt,
+    format_extract_prompt_batch,
+    parse_smol_response,
+    parse_smol_response_batch,
+)
 
 log = logging.getLogger(__name__)
 
@@ -146,6 +152,64 @@ def extract_entities(
     log.warning("EXTRACT_DEBUG model=%s ents=%d", model, len(parsed))
     return parsed
 
+
+def extract_entities_batch(
+    segments: list[dict],
+    origin: str,
+    container_work_id: str = "",
+    *,
+    model: str | None = None,
+    base_url: str | None = None,
+    timeout: float = 240.0,
+) -> list[tuple[int, list[dict]]] | None:
+    """Extract entities from several bilingual segments in one Ollama call.
+
+    ``segments`` is a list of ``{"seg_idx": int, "src": str, "tgt": str}``. Returns
+    ``[(seg_idx, [entity, ...]), ...]`` in seg_idx order, or None when the LLM
+    endpoint is unavailable (same contract as ``extract_entities`` — callers treat
+    None as "leave for offline batch"). A larger default timeout accommodates
+    the longer batched generation.
+    """
+    global _unavailable_logged
+    if model is None or base_url is None:
+        import config
+
+        base_url = base_url or config.OLLAMA_URL
+        model = model or resolve_smol_model(base_url=base_url)
+
+    prompt = format_extract_prompt_batch(
+        segments=segments, origin=origin, container_work_id=container_work_id
+    )
+    payload = json.dumps(
+        {
+            "model": model,
+            "system": SYSTEM_PROMPT,
+            "prompt": prompt,
+            "stream": False,
+            "options": {"temperature": 0},
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read())
+    except (OSError, ValueError) as e:
+        if not _unavailable_logged:
+            log.warning(
+                "smol live batch extraction unavailable (%s) — confirmed segments "
+                "will be picked up by the offline batch pipeline",
+                e,
+            )
+            _unavailable_logged = True
+        return None
+    parsed = parse_smol_response_batch(body.get("response", ""))
+    total = sum(len(ents) for _, ents in parsed)
+    log.warning("EXTRACT_DEBUG_BATCH model=%s segs=%d ents=%d", model, len(parsed), total)
+    return parsed
 
 _VERIFY_PROMPT_TEMPLATE = """\
 You are a strict fact-checker for a translation knowledge graph.

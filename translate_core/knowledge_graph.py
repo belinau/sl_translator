@@ -757,6 +757,18 @@ class KnowledgeGraph:
         gender_strategies: Optional[Dict[str, str]] = None,
         **kwargs,
     ) -> str:
+        # Slovenian: normalize declined surface forms to their glossary lemma
+        # before keying the node id, so e.g. "spoloma" (instrumental) folds into
+        # term:sl:spol with "spoloma" recorded as a variant — instead of becoming a
+        # separate term:sl:spoloma node. Forms not covered by the glossary
+        # reverse index are left unchanged (still saved as their own node).
+        if lang == "sl":
+            from .sl_lemma import lemmatize_sl
+            _lemma = lemmatize_sl(term)
+            if _lemma != term.strip().lower():
+                if display_form is None:
+                    display_form = term
+                term = _lemma
         node_id = f"term:{lang}:{term.lower()}"
 
         strategies = gender_strategies or {}

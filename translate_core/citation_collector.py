@@ -448,3 +448,150 @@ def extract_and_ingest(
     # write_to_kg already wires cited_in for every direct-write deferred kind;
     # no post-loop wiring is needed.
     return report
+
+
+# ── Batched extraction (adjacent apparatus segments in one call) ───────────────
+
+APPARATUS_FORMATS = {"footnote", "bibliography", "bibliography_entry", "endnote"}
+
+
+def group_adjacent_apparatus(
+    snippets: list[CitationSnippet], *, max_group: int = 8,
+) -> list[list[CitationSnippet]]:
+    """Group consecutive apparatus snippets so a reference plus its discussion
+
+    Groups are formed by adjacency on ``segment_idx`` within the same origin AND
+    apparatus format. Non-apparatus (body) snippets each form their own
+    singleton group so they are still extracted. Order is preserved.
+    """
+    _Group = list[CitationSnippet]
+    groups: list[_Group] = []
+    current: list[_Group] = []
+    last_key = None  # (origin, format)
+    for sn in sorted(snippets, key=lambda s: (s.origin, s.segment_idx)):
+        key = (sn.origin, sn.format) if sn.format in APPARATUS_FORMATS else None
+        if key is None or key != last_key:
+            if current:
+                groups.append(current)
+            current = [sn] if key is None else [sn]
+            last_key = key
+        else:
+            current.append(sn)
+    if current:
+        groups.append(current)
+    # Cap group size: a group larger than max_group (rare: a reference plus
+    # >8 discussion segments) is split into max_group-sized subgroups so one
+    # Ollama call never overflows context. Adjacency is preserved within each
+    # subgroup; the model sees each subgroup whole.
+    if max_group and max_group > 0:
+        capped: list[list[CitationSnippet]] = []
+        for g in groups:
+            if len(g) <= max_group:
+                capped.append(g)
+            else:
+                for j in range(0, len(g), max_group):
+                    capped.append(g[j: j + max_group])
+        groups = capped
+    return groups
+
+
+def extract_and_ingest_batch(
+    snippets: Iterable[CitationSnippet],
+    kg,
+    review_path: str = "data/extraction_review.json",
+    dropped_path: str = "data/extraction_dropped.jsonl",
+    *,
+    batch_size: int = 8,
+    extractor_batch: Optional[Callable] = None,
+    model_verify: Optional[Callable] = None,
+) -> IngestReport:
+    """Run live smol extraction + KG ingest on snippets, batching adjacent
+    apparatus segments into one Ollama call.
+
+    Mirrors ``extract_and_ingest`` but uses ``extract_entities_batch`` for each
+    group of consecutive apparatus snippets (up to ``batch_size`` per call), so a
+    multi-segment reference is seen whole. Non-apparatus snippets are sent
+    one per call as before. Falls back to single-segment ``extract_and_ingest``
+    semantics when the batch extractor is unavailable (returns None).
+
+    ``extractor_batch`` has the smol_client.extract_entities_batch contract:
+    ``(segments, origin, container_work_id) -> [(seg_idx, [entity]), ...] | None``.
+    """
+    from .entity_extraction.smol_extractor import _detect_source_lang, build_record
+    from .kg_ingest_entities import write_to_kg, score_all, dedup_records
+    from .entity_extraction.attribution_verifier import verify_records
+
+    if extractor_batch is None:
+        from .entity_extraction.smol_client import extract_entities_batch as _eeb
+        extractor_batch = _eeb
+    if model_verify is None:
+        from .entity_extraction.smol_client import verify_attribution as _va
+        model_verify = _va
+
+    report = IngestReport()
+    snip_list = list(snippets)
+    report.extracted = len(snip_list)
+
+    groups = group_adjacent_apparatus(snip_list)
+    all_records: list[dict] = []
+    for group in groups:
+        # One Ollama call per group. The caller caps group size at
+        # ``batch_size`` (see group_adjacent_apparatus) so a multi-segment
+        # reference is seen whole in one call; per-group success/failure is
+        # all-or-nothing, which lets the replay drain/keep map cleanly.
+        seg_objs = [
+            {"seg_idx": s.segment_idx, "src": s.text, "tgt": s.target_text or ""}
+            for s in group
+        ]
+        origin = group[0].origin
+        container = group[0].container_work_id or ""
+        # Drop short references per-segment (Ibid. etc.) before paying for a call.
+        keep_idx = [
+            s.segment_idx for s in group
+            if not is_short_reference(s.text) and len(s.text.strip()) >= 15
+        ]
+        if not keep_idx:
+            report.dropped += len(group)
+            continue
+        parsed = extractor_batch(
+            segments=seg_objs, origin=origin, container_work_id=container,
+        )
+        if parsed is None:
+            # LLM unavailable — count the whole group as errors; the caller
+            # (replay) leaves the entries pending for the next attempt.
+            report.errors += len(group)
+            continue
+        src_lang, tgt_lang = _detect_source_lang(origin)
+        seg_records: list[dict] = []
+        for seg_idx, ents in parsed:
+            for ent in ents:
+                rec = build_record(
+                    ent, origin=origin, seg_idx=seg_idx,
+                    container_work_id=container, src_lang=src_lang, tgt_lang=tgt_lang,
+                )
+                if rec is not None:
+                    seg_records.append(rec)
+        if seg_records:
+            verify_records(
+                seg_records,
+                "\n".join(s.text for s in group),
+                "\n".join(s.target_text or "" for s in group),
+                model_verify=model_verify,
+            )
+            all_records.extend(seg_records)
+        elif not ents:
+            # Reached but found no entities — not an error.
+            pass
+    # Score → dedup → re-score → write (same chokepoint as the single path).
+    deduped = dedup_records(score_all(all_records))
+    re_scored = score_all(deduped)
+    from pathlib import Path as _Path
+    stats = write_to_kg(
+        kg, re_scored,
+        review_path=_Path(review_path),
+        dropped_path=_Path(dropped_path),
+    )
+    report.written = stats.direct_write
+    report.queued = stats.review_queued
+    report.dropped += stats.dropped
+    return report
