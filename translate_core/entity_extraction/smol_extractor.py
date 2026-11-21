@@ -535,7 +535,16 @@ def _build_agent_person(
     except Exception:
         dg = _slugify(name)
     display_name = name  # preserve original casing
-
+    # Tag the agent's intellectual tradition (school) on the record signals
+    # so it appears next to the agent in the extraction output / review
+    # queue. Authoritative roster/dbpedia lookup only — None when unknown.
+    try:
+        from .school_lookup import lookup_school
+        _school = lookup_school(display_name)
+    except Exception:
+        _school = None
+    if not _school:
+        _school = None
     return {
         "kind": "agent_person",
         "payload": {
@@ -568,6 +577,11 @@ def _build_agent_person(
             # reflects that smol's structured-schema classification is far
             # stronger evidence than any regex/NER heuristic.
             "smol_verified_classification": True,
+            # Intellectual tradition (school) for this agent, from the authoritative
+            # roster/dbpedia lookup. None when the agent isn't a known theorist
+            # — smol lists it in the output so the user sees which agents
+            # still need a school, instead of hunting post-hoc.
+            "school": _school,
         },
     }
 

@@ -677,6 +677,16 @@ def write_to_kg(
                 mention_count=p.get("mention_count", 1),
             )
             agent_id_by_dedup[p["dedup_group"]] = agent_id
+            # Layer2: persist the agent's school to the roster so V5/V6
+            # reach the concept with no post-hoc hunt. Authoritative only
+            # (signals["school"] is None for unknown theorists).
+            _school = (r.get("signals") or {}).get("school")
+            if _school:
+                try:
+                    from .entity_extraction.school_lookup import persist_school
+                    persist_school(p["name"], _school)
+                except Exception:
+                    pass  # roster write is best-effort; never block ingest
             stats.bump(kind, tier)
             continue
 
