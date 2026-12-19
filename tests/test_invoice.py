@@ -498,3 +498,101 @@ def test_eslog_xml_party_name_dash_normalized(invoice_data):
     assert "\u2013" not in xml, "en-dash must be normalised to hyphen-minus"
     assert "URBAN BELINA - SAMOZAPOSLEN V KULTURI" in xml
     assert generate_eslog_xml(data)  # still serialises
+
+
+# ── paid flag ─────────────────────────────────────────────────────────
+
+def _invoice_record(num="2026-001", **over):
+    data = {
+        "invoice_number": num,
+        "issue_date": "2026-03-05",
+        "due_date": "2026-03-19",
+        "invoice_type": "plain",
+        "client_id": "c1",
+        "total": "120.00",
+        "line_items": [{"desc": "A.docx", "qty": "2", "price": "60", "unit": "stran"}],
+    }
+    data.update(over)
+    return data
+
+
+def test_invoice_paid_round_trip(store):
+    store.record_invoice(_invoice_record())
+    assert store.list_invoices()[0]["paid"] == 0
+    assert store.mark_invoice_paid("2026-001", True)
+    assert store.list_invoices()[0]["paid"] == 1
+    store.mark_invoice_paid("2026-001", False)
+    assert store.list_invoices()[0]["paid"] == 0
+    assert not store.mark_invoice_paid("2026-999", True)
+
+
+def test_record_invoice_replace_keeps_paid_when_carried(store):
+    """Editing an invoice rewrites its record: the caller carries `paid`."""
+    store.record_invoice(_invoice_record())
+    store.mark_invoice_paid("2026-001", True)
+    store.record_invoice(_invoice_record(total="140.00", paid=True))
+    assert store.list_invoices()[0]["total"] == "140.00"
+    assert store.list_invoices()[0]["paid"] == 1
+
+
+def test_paid_column_added_to_older_invoice_table(tmp_path):
+    """The live DB predates the column — opening the store migrates it."""
+    import sqlite3
+
+    from translate_core import client_store as cs
+
+    db = tmp_path / "old_clients.db"
+    conn = sqlite3.connect(db)
+    # The schema as it was before `paid` existed.
+    conn.executescript(cs._SCHEMA.replace(",\n    paid             INTEGER NOT NULL DEFAULT 0", ""))
+    conn.commit()
+    conn.close()
+
+    store = ClientStore(db_path=db)
+    cols = {r[1] for r in sqlite3.connect(db).execute("PRAGMA table_info(invoices)")}
+    assert "paid" in cols
+    store.record_invoice(_invoice_record())
+    assert store.list_invoices()[0]["paid"] == 0
+
+
+# ── yearly invoice report ─────────────────────────────────────────────
+
+def test_yearly_invoice_report_lists_number_date_sum_only():
+    """One row per invoice — no line items, no responsible persons —
+    oldest invoice first, with the year total."""
+    import io
+    from decimal import Decimal
+
+    from translate_core import billing_report as br
+
+    invoices = [
+        _invoice_record(
+            "2026-002", year=2026, issue_date="2026-11-25", total="572.59",
+            responsible_person="Nina Testna",
+            line_items=[{"desc": "Nika Arhar - Predmeti kot akterji_SLO.docx",
+                         "qty": "47716.0", "price": "0.012", "unit": "znak"}],
+        ),
+        _invoice_record("2026-001", year=2026, total="48.60"),
+    ]
+    rows = br.yearly_invoice_rows(invoices)
+    assert [(r["number"], r["issue_date"], r["total"]) for r in rows] == [
+        ("2026-001", "05.03.2026", Decimal("48.60")),
+        ("2026-002", "25.11.2026", Decimal("572.59")),
+    ]
+
+    doc = fitz.open(stream=br.generate_invoice_yearly_pdf(invoices), filetype="pdf")
+    # PyMuPDF extracts spaces as NBSP and hyphens as soft hyphens.
+    text = "".join(page.get_text() for page in doc).replace("\xa0", " ").replace("\xad", "-")
+    assert "Letno poročilo izdanih računov 2026" in text
+    for expected in ("2026-001", "2026-002", "05.03.2026", "25.11.2026", "621,19 EUR"):
+        assert expected in text
+    assert "Nika Arhar" not in text and "Nina Testna" not in text
+
+    ws = load_workbook(io.BytesIO(br.generate_invoice_yearly_xlsx(invoices))).active
+    cells = [c.value for row in ws.iter_rows() for c in row if c.value is not None]
+    assert "2026-001" in cells and "2026-002" in cells
+    assert ("2026-002", "25.11.2026", 572.59) == (
+        ws.cell(row=7, column=1).value, ws.cell(row=7, column=2).value, ws.cell(row=7, column=3).value
+    )
+    assert ws.cell(row=8, column=3).value == 621.19
+    assert not any(isinstance(v, str) and ("Nika Arhar" in v or "Nina Testna" in v) for v in cells)

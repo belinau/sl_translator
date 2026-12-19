@@ -12,8 +12,10 @@ import logging
 import uuid
 from datetime import datetime
 from pathlib import Path
+import threading
 import zipfile
 import xml.etree.ElementTree as ET
+from decimal import Decimal
 from typing import Any, Dict, Tuple
 
 
@@ -157,14 +159,30 @@ def save_project(ws: dict):
     for k in billing_keys:
         if k in ws:
             data[k] = ws[k]
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except Exception:
-        existing = {}
-    for k in billing_keys:
-        if k not in data and k in existing:
-            data[k] = existing[k]
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    # The autosave runs in the executor while card handlers patch billing
+    # fields from the UI thread: read-modify-write of the same file. The
+    # lock serialises the two, so a patch landing mid-save is not lost.
+    with _project_file_lock:
+        existing = (
+            json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        )
+        for k in billing_keys:
+            if k not in data and k in existing:
+                data[k] = existing[k]
+        _write_project_json(path, data)
+
+
+# Serialises every read-modify-write of a project JSON (autosave vs. card
+# billing patches, which run on different threads).
+_project_file_lock = threading.RLock()
+
+
+def _write_project_json(path: Path, data: dict) -> None:
+    """Write a project JSON atomically: a concurrent reader (project list,
+    load_project) sees either the old or the new file, never a partial one."""
+    tmp = path.with_name(f"{path.name}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def load_project(project_id: str):
@@ -201,13 +219,33 @@ def _save_billing_fields(project_id: str, fields: dict) -> None:
     path = PROJECTS_DIR / f"{project_id}.json"
     if not path.exists():
         return
-    try:
+    with _project_file_lock:
         data = json.loads(path.read_text(encoding="utf-8"))
-        for k, v in fields.items():
-            data[k] = v
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        data.update(fields)
+        _write_project_json(path, data)
+
+
+def _invoiced_line(filename: str, invoices: list[dict]) -> dict | None:
+    """The invoice line that bills *filename*, or None when the project was
+    never invoiced. Line descriptions start with the project filename,
+    optionally followed by " (Responsible person)".
+
+    Invoices are scanned in the store's order (newest first). Returns the
+    invoice number, the line's unit, its rate and its total.
+    """
+    for inv in invoices:
+        for li in inv.get("line_items") or []:
+            desc = li.get("desc") or ""
+            if desc and (desc.startswith(filename) or filename.startswith(desc)):
+                qty = Decimal(str(li.get("qty", "0")))
+                price = Decimal(str(li.get("price", "0")))
+                return {
+                    "invoice_number": inv["invoice_number"],
+                    "unit": li.get("unit") or "stran",
+                    "rate": float(price),
+                    "total": float(qty * price),
+                }
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1095,6 +1133,8 @@ def render_project_list(container: ui.column, client):
         _other_btn.on("click", lambda: _open_invoice_dialog("plain", allow_empty=True))
         _other_eracun_btn.on("click", lambda: _open_invoice_dialog("eracun", allow_empty=True))
 
+        # One invoice scan per render — not one decrypted list per card.
+        _all_invs = ClientStore().list_invoices()
         with ui.element("div").classes("w-full flex flex-col gap-4"):
             for p in projects:
                 pct = int(p["done"] / p["total"] * 100) if p["total"] else 0
@@ -1246,25 +1286,11 @@ def render_project_list(container: ui.column, client):
                             _pid = p["id"]
                             billing_state[_pid] = {"project": p, "rate": p.get("billing_rate"), "_checked": False}
                             # Check if this project has been invoiced
-                            _inv_num = None
-                            _inv_rate = None
-                            _inv_total = None
-                            _inv_unit = None
-                            try:
-                                _inv_store = ClientStore()
-                                _all_invs = _inv_store.list_invoices()
-                                for _inv in _all_invs:
-                                    for _li in _inv.get("line_items") or []:
-                                        if _li.get("desc", "").startswith(p["filename"]) or p["filename"].startswith(_li.get("desc", "")):
-                                            _inv_num = _inv["invoice_number"]
-                                            _inv_rate = float(_li.get("price", "0"))
-                                            _inv_total = float(Decimal(str(_li.get("qty", "0"))) * Decimal(str(_li.get("price", "0"))))
-                                            _inv_unit = _li.get("unit") or "stran"
-                                            break
-                                    if _inv_num:
-                                        break
-                            except Exception:
-                                pass
+                            _inv = _invoiced_line(p["filename"], _all_invs)
+                            _inv_num = _inv["invoice_number"] if _inv else None
+                            _inv_rate = _inv["rate"] if _inv else None
+                            _inv_total = _inv["total"] if _inv else None
+                            _inv_unit = _inv["unit"] if _inv else None
 
                             with ui.row().classes("items-center gap-1"):
                                 if _inv_num:
@@ -1367,26 +1393,28 @@ def render_project_list(container: ui.column, client):
                                                   _tv=_total_val_el, _tc=_total_cap_el,
                                                   _ust=_unit_state, _pid=_pid,
                                                   _inv_n=_inv_num, _inv_r=_inv_rate,
-                                                  _inv_t=_inv_total, _inv_u=_inv_unit,
-                                                  persist_unit=False):
+                                                  _inv_t=_inv_total, _inv_u=_inv_unit):
                             """Recompute unit options + rate + total for the
                             currently selected client. All per-iteration
                             widgets are captured by value (default args) —
                             the loop rebinds these names for every card.
 
-                            persist_unit: on user-interaction paths, write an
-                            effective-unit fallback (stran after switching to
-                            a client without the current unit's rates) to
-                            the project JSON.
+                            The stored billing_unit is only ever written here
+                            to heal an invoiced project back to its invoice
+                            line's unit. A unit the client has no rate for is
+                            shown as unrated — never silently downgraded to
+                            per-page, which would re-price the project.
                             """
+                            if _inv_n and _inv_u and _ust["unit"] != _inv_u:
+                                # Once invoiced, the invoice line's unit is the
+                                # source of truth for the project's billing.
+                                _ust["unit"] = _inv_u
+                                _p["billing_unit"] = _inv_u
+                                _persist_billing(_pid, billing_unit=_inv_u)
                             _cid = _csel.value
                             rec = _store.get_client(_cid) if _cid else None
                             units = _available_billing_units(rec, _p["lang_pair"])
                             unit = _ust["unit"] if _ust["unit"] in units else "stran"
-                            if persist_unit and unit != _ust["unit"]:
-                                _ust["unit"] = unit
-                                _p["billing_unit"] = unit
-                                _persist_billing(_pid, billing_unit=unit)
                             _usel.set_options(
                                 {u: config.unit_short_label(u) for u in units}, value=unit
                             )
@@ -1400,6 +1428,13 @@ def render_project_list(container: ui.column, client):
                                 )
                                 _tot = _inv_t if _inv_t else round(_p["pages"] * _inv_r, 2)
                                 _tv.set_text(f"{_tot:,.2f} EUR")
+                                return
+                            if not _inv_n and _ust["unit"] not in units:
+                                _rv.set_text(
+                                    f"— no {config.unit_short_label(_ust['unit'])} rate for this client"
+                                )
+                                _tv.set_text("0,00 EUR")
+                                _tc.set_text("total (unit unrated)")
                                 return
                             rate = rec.get_rate("Prevod", _p["lang_pair"], unit) if rec else None
                             if rate is None:
@@ -1435,7 +1470,7 @@ def render_project_list(container: ui.column, client):
                                 ),
                             )
                             _persist_billing(_pid, client_id=_cid)
-                            _refresh(persist_unit=True)
+                            _refresh()
 
                         def _on_card_unit_change(e, _pid=_pid, _p=p, _ust=_unit_state,
                                                  _refresh=_refresh_card_billing):
@@ -2318,31 +2353,24 @@ def page_invoices():
                 _update_counter_label()
 
             def _gen_report():
-                from translate_core.billing_report import generate_pdf, generate_xlsx
+                from translate_core.billing_report import (
+                    generate_invoice_yearly_pdf, generate_invoice_yearly_xlsx,
+                )
                 yr = int(_report_year.value or current_year)
                 invoices = store.list_invoices(yr)
                 if not invoices:
                     ui.notify(f"No invoices found for {yr}.", type="warning")
                     return
-                report_projects = []
-                for inv in invoices:
-                    for li in inv.get("line_items") or []:
-                        report_projects.append({
-                            "filename": li.get("desc", ""),
-                            "lang_pair": li.get("lang_pair", "").replace(">", "->").lower() if ">" in li.get("lang_pair","") else "en->sl",
-                            "chars_with": 0,
-                            "chars_without": 0,
-                            "pages": float(li.get("qty", "0")),
-                            "rate": float(li.get("price", "0")),
-                            "total": float(Decimal(li.get("qty", "0")) * Decimal(li.get("price", "0"))),
-                            "responsible_person": li.get("responsible_person", ""),
-                        })
-                ts = f"{yr}"
-                pdf = generate_pdf(report_projects)
-                xlsx = generate_xlsx(report_projects)
-                ui.download(xlsx, filename=f"invoice_report_{yr}.xlsx")
-                ui.download(pdf, filename=f"invoice_report_{yr}.pdf")
-                ui.notify(f"Yearly report for {yr}: {len(invoices)} invoices, {len(report_projects)} line items", type="positive")
+                log.info("yearly invoice report: year=%s, %d invoices", yr, len(invoices))
+                ui.download(
+                    generate_invoice_yearly_xlsx(invoices),
+                    filename=f"invoice_report_{yr}.xlsx",
+                )
+                ui.download(
+                    generate_invoice_yearly_pdf(invoices),
+                    filename=f"invoice_report_{yr}.pdf",
+                )
+                ui.notify(f"Yearly report for {yr}: {len(invoices)} invoices", type="positive")
 
             _inv_container = ui.column().classes("w-full gap-3")
             _update_counter_label()
@@ -2688,6 +2716,7 @@ def page_invoices():
                                     "project_code": _e_proj.value or "",
                                     "doc_date": _e_doc_date.value or "",
                                     "doc_type": _e_doc_type.value or "Pogodba",
+                                    "paid": bool(inv.get("paid")),
                                     "total": str(inv_data.total),
                                     "pdf_path": pdf_path,
                                     "xml_path": xml_path,
@@ -2715,6 +2744,17 @@ def page_invoices():
                     if not invoices:
                         ui.label("No invoices issued yet.").classes("opacity-50 py-8")
                         return
+                    def _make_paid_handler(_num, _badge):
+                        def _on_paid(e):
+                            log.info("invoice %s paid=%s", _num, e.value)
+                            store.mark_invoice_paid(_num, bool(e.value))
+                            _badge.set_visibility(bool(e.value))
+                            ui.notify(
+                                f"Invoice {_num} marked as {'paid' if e.value else 'unpaid'}",
+                                type="positive",
+                            )
+                        return _on_paid
+
                     for inv in invoices:
                         client = store.get_client(inv["client_id"])
                         cname = client.name if client else "(deleted client)"
@@ -2733,9 +2773,16 @@ def page_invoices():
                                         f"Due {_sl_date_str(inv['due_date'])}  ·  "
                                         f"Approved by: {inv.get('approver') or '—'}"
                                     ).classes("text-[9px] opacity-50")
-                                with ui.row().classes("items-center gap-3 shrink-0"):
+                                with ui.row().classes("items-center shrink-0").style("gap: 0.75rem"):
                                     ui.label(f"{inv['total']} EUR").classes(
                                         "text-base font-black tabular-nums text-positive"
+                                    )
+                                    _paid_badge = ui.badge("PAID", color="positive").classes("text-[8px]")
+                                    _paid_badge.set_visibility(bool(inv["paid"]))
+                                    ui.checkbox("Paid", value=bool(inv["paid"])).props(
+                                        "dense size=sm"
+                                    ).classes("text-[9px]").on_value_change(
+                                        _make_paid_handler(inv["invoice_number"], _paid_badge)
                                     )
                                     files_exist = bool(
                                         inv.get("pdf_path") and Path(inv["pdf_path"]).exists()

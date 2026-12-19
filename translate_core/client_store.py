@@ -83,8 +83,9 @@ CREATE TABLE IF NOT EXISTS invoices (
     line_items       TEXT NOT NULL,
     pdf_path         TEXT,
     xml_path         TEXT,
-    xlsx_path        TEXT,
-    created_at       TEXT NOT NULL
+    xlsx_path         TEXT,
+    created_at       TEXT NOT NULL,
+    paid             INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -153,6 +154,8 @@ class ClientStore:
             for col in ("approver", "pdf_path", "xml_path", "xlsx_path"):
                 if col not in icols:
                     conn.execute(f"ALTER TABLE invoices ADD COLUMN {col} TEXT")
+            if "paid" not in icols:
+                conn.execute("ALTER TABLE invoices ADD COLUMN paid INTEGER NOT NULL DEFAULT 0")
             os.chmod(self._db_path, 0o600)
             conn.commit()
         finally:
@@ -417,8 +420,8 @@ class ClientStore:
                    (invoice_number, year, invoice_type, client_id,
                     issue_date, due_date, service_date_from, service_date_to,
                     responsible_person, approver, order_number, project_code,
-                    total, line_items, pdf_path, xml_path, xlsx_path, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    total, line_items, pdf_path, xml_path, xlsx_path, created_at, paid)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     data["invoice_number"],
                     int(data["issue_date"][:4]),
@@ -438,9 +441,23 @@ class ClientStore:
                     data.get("xml_path") or None,
                     data.get("xlsx_path") or None,
                     now,
+                    int(bool(data.get("paid"))),
                 ),
             )
             conn.commit()
+        finally:
+            conn.close()
+
+    def mark_invoice_paid(self, invoice_number: str, paid: bool) -> bool:
+        """Flag an invoice as paid (or unpaid again)."""
+        conn = self._connect()
+        try:
+            cur = conn.execute(
+                "UPDATE invoices SET paid = ? WHERE invoice_number = ?",
+                (int(bool(paid)), invoice_number),
+            )
+            conn.commit()
+            return cur.rowcount > 0
         finally:
             conn.close()
 

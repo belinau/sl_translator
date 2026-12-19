@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 from datetime import date
 from decimal import Decimal
 
@@ -333,3 +334,66 @@ def test_billing_report_prices_in_project_unit():
     assert rows[2]["unit"] == "stran"
     assert rows[2]["qty"] == 1.9
     assert rows[2]["total"] == 41.04
+
+
+# ── billing patch landing mid-autosave ───────────────────────────────
+
+def test_billing_patch_during_autosave_is_not_lost(projects_dir, monkeypatch):
+    """save_project reads the billing fields off disk, then writes. A card
+    patch that lands in between (other thread) used to be overwritten —
+    the project "lost its unit". The writers are serialised, so the patch
+    waits for the save and is applied on top of it."""
+    import main
+
+    _write_project(projects_dir, client_id="ef2ac2ce")
+    real_dumps = json.dumps
+    patch = threading.Thread(
+        target=main._save_billing_fields, args=("abcdef12",), kwargs={"fields": {"billing_unit": "znak"}}
+    )
+    fired = []
+
+    def hooked_dumps(*args, **kwargs):
+        # First project write with autosave payload keys = save_project's own
+        # write: its disk read is done, the write is pending.
+        data = args[0] if args else kwargs.get("obj")
+        if not fired and isinstance(data, dict) and "pipeline" in data and "segments_meta" in data:
+            fired.append(True)
+            patch.start()
+            patch.join(timeout=0.5)
+        return real_dumps(*args, **kwargs)
+
+    monkeypatch.setattr(main.json, "dumps", hooked_dumps)
+    main.save_project(_autosave_payload())
+    patch.join(timeout=5)
+    assert fired
+    saved = json.loads((projects_dir / "abcdef12.json").read_text(encoding="utf-8"))
+    assert saved["segments"][0]["status"] == "done"
+    assert saved["billing_unit"] == "znak"
+
+
+# ── invoiced project ↔ invoice line matching ──────────────────────────
+
+def test_invoiced_line_matches_filename_and_prices_in_line_unit():
+    import main
+
+    invoices = [{
+        "invoice_number": "2026-022",
+        "line_items": [
+            {"desc": "Other.docx", "qty": "1.0", "price": "21.6", "unit": "stran"},
+            {"desc": "Nika Arhar - Predmeti kot akterji_SLO.docx",
+             "qty": "47716.0", "price": "0.012", "unit": "znak"},
+        ],
+    }]
+    got = main._invoiced_line("Nika Arhar - Predmeti kot akterji_SLO.docx", invoices)
+    assert got == {
+        "invoice_number": "2026-022", "unit": "znak", "rate": 0.012, "total": 572.592,
+    }
+    assert main._invoiced_line("Never invoiced.docx", invoices) is None
+
+
+def test_invoiced_line_ignores_empty_descriptions():
+    """A manual line without a description names no project."""
+    import main
+
+    invoices = [{"invoice_number": "2026-024", "line_items": [{"desc": "", "unit": "pavšal"}]}]
+    assert main._invoiced_line("Any project.docx", invoices) is None
