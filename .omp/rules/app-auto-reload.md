@@ -25,3 +25,18 @@ triggers an automatic worker reload — no restart needed.
   + subsequent `NiceGUI ready to go` line.
 - Ask the user to **reload their browser tab** (the WebSocket reconnects to
   the new worker) — do not assume the old tab is live.
+
+## Homebrew Python upgrades (`com.bel.translator.python-watch`)
+
+The app runs on Homebrew's Python (`.venv/bin/python3.14` links into
+`/opt/homebrew/Cellar/python@3.14/<version>`). `brew upgrade python@3.14`
+replaces that install on disk while the running app still points at the
+deleted copy: its auto-reload then fails (`ModuleNotFoundError: No module
+named 'pkgutil'` in `logs/launchd.err.log`) and the app hangs on :8080
+while launchd still reports it running.
+
+A second agent, `~/Library/LaunchAgents/com.bel.translator.python-watch.plist`,
+watches `/opt/homebrew/Cellar/python@3.14` and runs
+`launchctl kickstart -k gui/501/com.bel.translator` when it changes.
+Startup takes 1–2 minutes; a fresh `NiceGUI ready to go` line in
+`logs/launchd.out.log` confirms the app is back.
