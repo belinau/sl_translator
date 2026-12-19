@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 import html as html_lib
+import importlib.util
 import json
 import os
 import pathlib
@@ -25,31 +26,23 @@ log = logging.getLogger(__name__)
 import config
 
 # ---------------------------------------------------------------------------
-# Imports for NLP
+# Optional NLP dependencies
 # ---------------------------------------------------------------------------
-try:
-    import spacy
+# The graph code does not use NLP libraries itself. Presence is reported
+# without importing them (spaCy, classla and stanza load numpy, pandas and
+# torch); see translate_core.qa for the lemmatiser.
 
-    HAS_SPACY = True
-except ImportError:
-    spacy = None  # type: ignore[assignment]
-    HAS_SPACY = False
 
-try:
-    import classla
+def _installed(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
 
-    HAS_CLASSLA = True
-except ImportError:
-    classla = None  # type: ignore[assignment]
-    HAS_CLASSLA = False
 
-try:
-    import stanza
-
-    HAS_STANZA = True
-except ImportError:
-    stanza = None  # type: ignore[assignment]
-    HAS_STANZA = False
+HAS_SPACY = _installed("spacy")
+HAS_CLASSLA = _installed("classla")
+HAS_STANZA = _installed("stanza")
 
 # Optional imports
 try:

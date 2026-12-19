@@ -1,4 +1,6 @@
 # translate_core/qa.py
+import importlib
+import importlib.util
 import logging
 import re
 import threading
@@ -11,29 +13,21 @@ from .style_rules import citation_hints, emphasis_integrity, footnote_integrity,
 # ---------------------------------------------------------------------------
 # Optional NLP dependencies
 # ---------------------------------------------------------------------------
-try:
-    import spacy
+# Presence is checked without importing. spaCy, classla and stanza pull in
+# numpy, pandas and torch, so they are imported only when ``_ensure_nlp``
+# constructs a pipeline that needs them.
 
-    HAS_SPACY = True
-except ImportError:
-    spacy = None  # type: ignore[assignment]
-    HAS_SPACY = False
 
-try:
-    import classla
+def _installed(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
 
-    HAS_CLASSLA = True
-except ImportError:
-    classla = None  # type: ignore[assignment]
-    HAS_CLASSLA = False
 
-try:
-    import stanza
-
-    HAS_STANZA = True
-except ImportError:
-    stanza = None  # type: ignore[assignment]
-    HAS_STANZA = False
+HAS_SPACY = _installed("spacy")
+HAS_CLASSLA = _installed("classla")
+HAS_STANZA = _installed("stanza")
 
 logger = logging.getLogger(__name__)
 
@@ -153,47 +147,59 @@ def _ensure_nlp(lang: str) -> Any:
 
     nlp = None
 
-    # --- 1. classla (Slavic specialists) ---
-    if HAS_CLASSLA and classla is not None:
+    def _load(module: str) -> Any:
+        """Import an NLP package on demand; None when it is unusable."""
         try:
-            nlp = classla.Pipeline(
-                lang,
-                processors="tokenize,lemma",
-                use_gpu=False,
-                verbose=False,
-            )
+            return importlib.import_module(module)
         except Exception:
-            nlp = None
+            return None
+
+    # --- 1. classla (Slavic specialists) ---
+    if HAS_CLASSLA:
+        classla = _load("classla")
+        if classla is not None:
+            try:
+                nlp = classla.Pipeline(
+                    lang,
+                    processors="tokenize,lemma",
+                    use_gpu=False,
+                    verbose=False,
+                )
+            except Exception:
+                nlp = None
 
     # --- 2. stanza (broad language support) ---
-    if nlp is None and HAS_STANZA and stanza is not None:
-        try:
-            import torch
+    if nlp is None and HAS_STANZA:
+        stanza = _load("stanza")
+        if stanza is not None:
+            try:
+                import torch
 
-            with _torch_load_lock:
-                _orig_load = torch.load
+                with _torch_load_lock:
+                    _orig_load = torch.load
 
-                def _patched_load(*args: Any, **kwargs: Any) -> Any:
-                    kwargs["weights_only"] = False
-                    return _orig_load(*args, **kwargs)
+                    def _patched_load(*args: Any, **kwargs: Any) -> Any:
+                        kwargs["weights_only"] = False
+                        return _orig_load(*args, **kwargs)
 
-                torch.load = _patched_load
-                try:
-                    nlp = stanza.Pipeline(
-                        lang,
-                        processors="tokenize,lemma",
-                        use_gpu=False,
-                        verbose=False,
-                    )
-                finally:
-                    torch.load = _orig_load
-        except Exception:
-            nlp = None
+                    torch.load = _patched_load
+                    try:
+                        nlp = stanza.Pipeline(
+                            lang,
+                            processors="tokenize,lemma",
+                            use_gpu=False,
+                            verbose=False,
+                        )
+                    finally:
+                        torch.load = _orig_load
+            except Exception:
+                nlp = None
 
     # --- 3. spaCy ---
-    if nlp is None and HAS_SPACY and spacy is not None:
+    if nlp is None and HAS_SPACY:
+        spacy = _load("spacy")
         model_name = _SPACY_MODEL_NAMES.get(lang)
-        if model_name is not None:
+        if spacy is not None and model_name is not None:
             try:
                 nlp = spacy.load(model_name, disable=["ner", "parser"])
             except Exception:
@@ -215,11 +221,8 @@ def _lemmatize(text: str, lang: str) -> List[str]:
         # Fallback: extract alphabetic word tokens (strip punctuation)
         return [m.lower() for m in re.findall(r'\w+', text)]
 
-    if HAS_CLASSLA and classla is not None and isinstance(nlp, classla.Pipeline):
-        doc = nlp(text)
-        return [w.lemma.lower() for s in doc.sentences for w in s.words if w.text.isalpha()]
-
-    if HAS_STANZA and stanza is not None and type(nlp).__module__.startswith("stanza"):
+    # classla and stanza share the document/ sentences / words layout.
+    if type(nlp).__module__.split(".", 1)[0] in ("classla", "stanza"):
         doc = nlp(text)
         return [w.lemma.lower() for s in doc.sentences for w in s.words if w.text.isalpha()]
 

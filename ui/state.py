@@ -47,6 +47,9 @@ class WorkspaceState:
 
         self.is_dirty: bool = False
         self.save_status: str = "saved"  # saved | saving | unsaved
+        # True once a segment's text or status changed since the last save.
+        # A switch that only moves the cursor saves on a much longer delay.
+        self._content_changed: bool = False
         # NiceGUI Client tied to the current page render. Stored so background
         # tasks can enter the client context (`with state.client:`) before
         # touching UI APIs — without this, the WebSocket may receive payloads
@@ -80,6 +83,7 @@ class WorkspaceState:
         self.current["source"] = new_seg["source"]
         self.current["target"] = new_seg["target"]
         self.notify("active_index")
+        # Only the cursor moved: defer the save (see _save_after_delay).
         self.request_autosave()
 
     def set_target(self, value: str) -> None:
@@ -95,6 +99,7 @@ class WorkspaceState:
             if self.current.get("target") != value:
                 self.current["target"] = value
             self.is_dirty = True
+            self._content_changed = True
             self.notify("target")
             self.request_autosave()
 
@@ -103,6 +108,7 @@ class WorkspaceState:
             return
         if self.segments[idx]["status"] != "done":
             self.segments[idx]["status"] = "done"
+            self._content_changed = True
             self.notify("segments")
             self.request_autosave()
 
@@ -123,9 +129,14 @@ class WorkspaceState:
         self.notify("save_status")
         self._save_task = loop.create_task(self._save_after_delay())
 
-    async def _save_after_delay(self) -> None:
+    async def _save_after_delay(self, delay: float | None = None) -> None:
+        # Edited or confirmed segments save soon. A position-only change
+        # rewrites the whole project file just to persist active_index, so
+        # it waits longer and is pushed back by every further switch.
+        if delay is None:
+            delay = 2.0 if self._content_changed else 30.0
         try:
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(delay)
             self.save_status = "saving"
             self.notify("save_status")
             payload = {
@@ -143,6 +154,7 @@ class WorkspaceState:
             payload["house_style"] = self.house_style
             await asyncio.get_running_loop().run_in_executor(None, self._save_callback, payload)
             self.is_dirty = False
+            self._content_changed = False
             self.save_status = "saved"
             self.notify("save_status")
         except asyncio.CancelledError:

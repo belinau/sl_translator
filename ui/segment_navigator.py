@@ -22,24 +22,36 @@ _COLUMNS = [
 
 
 def _rows(state: WorkspaceState) -> list[dict]:
-    active = state.active_index
+    # The active segment is NOT part of the row data: NiceGUI resends every
+    # row whenever the table is updated, so marking it here costs one full
+    # rows payload per segment switch. It is shown by _active_row_rule.
     out = []
     for s in state.segments:
-        is_active = s["id"] == active
         n_comments = len(s.get("comments") or ())
-        status = "✓" if s["status"] == "done" else ("●" if is_active else "")
         out.append({
             "id": s["id"],
-            "n": (f"▶ {s['id'] + 1}" if is_active else str(s["id"] + 1)),
-            "preview": ("▸ " if is_active else "") + (s["target"] or s["source"] or "")[:120],
-            "status": status,
+            "n": str(s["id"] + 1),
+            "preview": (s["target"] or s["source"] or "")[:120],
+            "status": "✓" if s["status"] == "done" else "",
             "comments": n_comments,
         })
     return out
 
 
+def _active_row_rule(table_id: int, segment_id: int) -> str:
+    """CSS rule that highlights the navigator row of the active segment.
+
+    Rows carry their segment id on the first cell (``data-sl-seg``), and
+    NiceGUI gives the table element the DOM id ``c<table_id>``.
+    """
+    return (
+        f'#c{table_id} tr:has(td[data-sl-seg="{segment_id}"]) '
+        "{ background-color: color-mix(in srgb, var(--q-positive) 14%, transparent); }"
+    )
+
+
 _COMMENTS_SLOT = """
-<q-td :props="props" style="width: 28px; padding-right: 2px">
+<q-td :props="props" :data-sl-seg="props.row.id" style="width: 28px; padding-right: 2px">
   <q-icon v-if="props.row.comments > 0" name="chat" size="16px" color="amber-8">
     <q-badge v-if="props.row.comments > 0" color="amber-8" text-color="white"
              floating rounded :label="props.row.comments" />
@@ -58,6 +70,9 @@ def build(state: WorkspaceState) -> dict:
                 "text-[10px] font-medium opacity-60"
             )
 
+        # One small style element per navigator: its text names the active row,
+        # so switching segments updates a single CSS rule instead of all rows.
+        active_row_rule = ui.html("", tag="style", sanitize=False)
         table = (
             ui.table(
                 columns=_COLUMNS,
@@ -69,6 +84,7 @@ def build(state: WorkspaceState) -> dict:
             .classes("w-full rounded-xl h-[58vh] max-h-[900px]")
         )
         table.add_slot("body-cell-comments", _COMMENTS_SLOT)
+        active_row_rule.set_content(_active_row_rule(table.id, state.active_index))
 
     def _on_row_click(e):
         # e.args = [event_dict, row_dict, index]
@@ -84,7 +100,6 @@ def build(state: WorkspaceState) -> dict:
         try:
             table.rows = _rows(state)
             table.update()
-            count_label.set_text(f"{state.active_index + 1} / {len(state.segments)}")
         except Exception as ex:
             print(f"[navigator refresh] {ex}")
 
@@ -97,7 +112,8 @@ def build(state: WorkspaceState) -> dict:
             print(f"[navigator scroll] {ex}")
 
     def _on_active() -> None:
-        _refresh_rows()
+        # Only the highlight moves: rows stay as they are and are not resent.
+        active_row_rule.set_content(_active_row_rule(table.id, state.active_index))
         count_label.set_text(f"{state.active_index + 1} / {len(state.segments)}")
         _scroll_to_active()
 

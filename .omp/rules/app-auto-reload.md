@@ -37,6 +37,9 @@ while launchd still reports it running.
 
 A second agent, `~/Library/LaunchAgents/com.bel.translator.python-watch.plist`,
 watches `/opt/homebrew/Cellar/python@3.14` and runs
-`launchctl kickstart -k gui/501/com.bel.translator` when it changes.
+`scripts/python_watch_restart.sh` when it changes. The script restarts the app
+(`launchctl kickstart -k gui/501/com.bel.translator`) only if the Python build
+on disk differs from the one the app is running on; each run is logged in
+`logs/launchd.watch.out.log`.
 Startup takes 1–2 minutes; a fresh `NiceGUI ready to go` line in
 `logs/launchd.out.log` confirms the app is back.
