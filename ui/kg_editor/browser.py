@@ -366,7 +366,7 @@ def page_browser():
             if not kg.G.has_node(tgt):
                 ui.notify(f"Node '{tgt}' not found.", type="negative")
                 return
-            await run.io_bound(_add_edge_async, nid, tgt, rel_name)
+            await _add_edge(nid, tgt, rel_name)
 
         ui.button("Link", icon="link", on_click=_do_add).props("color=primary dense unelevated").classes("w-full mt-1")
 

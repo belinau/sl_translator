@@ -388,6 +388,11 @@ async def init_resources():
     module (matters with NiceGUI's auto-reload: the worker runs as
     __mp_main__, not __main__)."""
     global tm, glossary, kg, doc_parser, qa_engine
+    # Re-arm the reviewer-funnel expiry watchdog after a restart, so
+    # expired reviews do not stay exposed.
+    from translate_core import review_manager as _rm
+
+    _rm.resume_watchdog()
     try:
         tm = TranslationMemory()
         app_state.tm = tm

@@ -18,6 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 import config
+from nicegui import context, ui
 
 
 def infer_pipeline(ws: dict) -> str:
@@ -160,9 +161,12 @@ class WorkspaceState:
         except asyncio.CancelledError:
             pass
         except Exception as e:
+            print(f"[State autosave] {e}")
             self.save_status = "unsaved"
             self.notify("save_status")
-            print(f"[State autosave] {e}")
+            if self.client:
+                with self.client:
+                    ui.notify(f"Save failed — your changes are not yet saved. ({e})", type="negative")
 
 _kg_save_task: asyncio.Task | None = None
 
@@ -187,3 +191,11 @@ async def _kg_save_loop(save_callable: Callable[[], Any], delay: float) -> None:
         pass
     except Exception as e:
         print(f"[KG save] {e}")
+        # The task inherits the caller's page slot stack, so the notify
+        # reaches the page that requested the save. Off-page: nothing to show.
+        try:
+            client = context.client
+        except RuntimeError:
+            return
+        with client:
+            ui.notify(f"Knowledge graph save failed — changes are not yet saved. ({e})", type="negative")

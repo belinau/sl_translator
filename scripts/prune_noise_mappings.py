@@ -22,7 +22,8 @@ Usage
 from __future__ import annotations
 
 import argparse
-import json
+import sqlite3
+from datetime import datetime, timezone
 import sys
 from collections import Counter
 from pathlib import Path
@@ -31,8 +32,25 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import config
+
 MIN_CONF = 0.5
 MAX_FANOUT = 2  # Fan-out ≤2: src-term→1 has 3022 mappings, →2 has 1037; tail is noise.
+
+
+def _backup_live(sqlite_path: Path) -> Path:
+    """Consistent copy of the live SQLite graph before the first write."""
+    dest_dir = sqlite_path.parent / "backups"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = dest_dir / f"{Path(__file__).stem}-{stamp}.sqlite"
+    src = sqlite3.connect(sqlite_path)
+    try:
+        with sqlite3.connect(dest) as out:
+            src.backup(out)
+    finally:
+        src.close()
+    return dest
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,13 +65,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    db_path = ROOT / "data" / "knowledge.db"
-    if not db_path.exists():
-        print(f"ERROR: {db_path} not found", file=sys.stderr)
+    from translate_core.knowledge_graph import KnowledgeGraph
+
+    live_path = config.KG_DB_PATH.with_suffix(".sqlite")
+    if not live_path.exists():
+        print(f"ERROR: live graph {live_path} not found", file=sys.stderr)
         return 1
 
-    print(f"Loading {db_path} …")
-    kg_data = json.loads(db_path.read_text(encoding="utf-8"))
+    print(f"Loading {live_path} …")
+    # Plan and apply both work on the live SQLite graph.
+    kg = KnowledgeGraph()
+    kg_data = {
+        "nodes": [{"id": nid, **d} for nid, d in kg.G.nodes(data=True)],
+        "edges": [{"source": u, "target": v, **d} for u, v, d in kg.G.edges(data=True)],
+    }
 
     nodes = kg_data["nodes"]
     edges = kg_data["edges"]
@@ -184,10 +209,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\nDRY RUN — {len(delete_ids)} mappings and {len(orphan_term_ids)} orphan terms would be deleted. Re-run with --apply.")
         return 0
 
-    # ── Apply deletions ──
-    from translate_core.knowledge_graph import KnowledgeGraph
-
-    kg = KnowledgeGraph(db_path)
+    # ── Apply deletions: back up the live graph first, abort on backup failure ──
+    try:
+        backup_path = _backup_live(kg.sqlite_path)
+    except (sqlite3.Error, OSError) as e:
+        print(f"ERROR: backup failed, no changes made: {e}", file=sys.stderr)
+        return 1
+    print(f"  Backup written: {backup_path}")
 
     # Delete mappings
     deleted_mappings = 0
@@ -202,8 +230,7 @@ def main(argv: list[str] | None = None) -> int:
             deleted_terms += 1
 
     print(f"\n  Deleted {deleted_mappings} mapping nodes, {deleted_terms} orphan term nodes.")
-    kg.save()
-    print(f"  Saved {db_path}")
+    print(f"  Live graph: {kg.sqlite_path}")
 
     return 0
 

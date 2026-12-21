@@ -417,7 +417,9 @@ def _funnel_is_running(port: int = 8080) -> bool:
 
 
 def start_funnel(port: int = 8080, validity_days: int = DEFAULT_VALIDITY_DAYS) -> tuple[str, str]:
-    """Start a Tailscale funnel for the NiceGUI port.
+    """Start a Tailscale funnel exposing ONLY the external reviewer page
+    (`/review/ext`) and its NiceGUI assets/websocket (`/_nicegui`); the rest
+    of the app is not published.
 
     Returns ``(url, expires_at_iso)``.
 
@@ -432,13 +434,21 @@ def start_funnel(port: int = 8080, validity_days: int = DEFAULT_VALIDITY_DAYS) -
     # The reset→restart cycle in the old code killed all other active
     # reviews' funnels for 1-2 seconds (or permanently if the restart failed).
     if not _funnel_is_running(port):
-        subprocess.run(["tailscale", "funnel", "reset"], capture_output=True, timeout=5)
-        result = subprocess.run(
-            ["tailscale", "funnel", "--bg", str(port)],
-            capture_output=True, text=True, timeout=10,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"tailscale funnel failed: {result.stderr.strip()}")
+        if _legacy_mount_on_port(port):
+            # Tailscale merges new mounts instead of replacing, so a legacy
+            # whole-app "/" mount must be cleared first.  "off" removes only
+            # the web mounts; other apps' TCP forwards survive.
+            subprocess.run(
+                ["tailscale", "funnel", "--yes", "--https=443", "off"],
+                capture_output=True, timeout=10,
+            )
+        for mount, target in _reviewer_mounts(port):
+            result = subprocess.run(
+                ["tailscale", "funnel", "--bg", "--yes", "--set-path", mount, target],
+                capture_output=True, text=True, timeout=10,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"tailscale funnel failed: {result.stderr.strip()}")
     machine = get_machine_name()
     url = f"https://{machine}"
     expires_at = (
@@ -448,10 +458,49 @@ def start_funnel(port: int = 8080, validity_days: int = DEFAULT_VALIDITY_DAYS) -
     return url, expires_at
 
 
+def _reviewer_mounts(port: int) -> list[tuple[str, str]]:
+    """The only paths published: the reviewer page and its NiceGUI
+    assets/websocket.  Tailscale strips the mount prefix before
+    forwarding, so the target must repeat the path."""
+    return [
+        ("/review/ext", f"http://127.0.0.1:{port}/review/ext"),
+        ("/_nicegui", f"http://127.0.0.1:{port}/_nicegui"),
+    ]
+
+
+def _legacy_mount_on_port(port: int) -> bool:
+    """True if a web handler proxies to our port but is not one of the
+    reviewer mounts (e.g. the old whole-app "/" mount)."""
+    mounts = set(_reviewer_mounts(port))
+    for host, cfg in _funnel_status().get("Web", {}).items():
+        for path, handler in cfg.get("Handlers", {}).items():
+            proxy = handler.get("Proxy", "")
+            on_our_port = f"127.0.0.1:{port}" in proxy or f"localhost:{port}" in proxy
+            if on_our_port and (path, proxy) not in mounts:
+                return True
+    return False
+
+
+def _funnel_status() -> dict:
+    """Parse ``tailscale funnel status --json``; ``{}`` when unavailable."""
+    if not _tailscale_available():
+        return {}
+    try:
+        result = subprocess.run(
+            ["tailscale", "funnel", "status", "--json"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0:
+            return {}
+        return json.loads(result.stdout)
+    except Exception:
+        return {}
+
+
 def stop_funnel() -> None:
     """Tear down the Tailscale funnel — but only if no other active
     reviews remain.  Since all reviews share a single-port funnel,
-    resetting it here would kill every other active reviewer's URL.
+    taking it down here would kill every other active reviewer's URL.
     """
     global _watchdog_task
     # Check if any other review is still active.  If so, keep the funnel.
@@ -464,7 +513,12 @@ def stop_funnel() -> None:
         _watchdog_task.cancel()
         _watchdog_task = None
     if _tailscale_available():
-        subprocess.run(["tailscale", "funnel", "reset"], capture_output=True, timeout=5)
+        # "off" removes the web mounts only; "reset" would also delete
+        # other apps' TCP forwards on this machine.
+        subprocess.run(
+            ["tailscale", "funnel", "--yes", "--https=443", "off"],
+            capture_output=True, timeout=10,
+        )
 
 
 def prolong_funnel(clone: dict, extra_days: int) -> str:
@@ -535,6 +589,13 @@ def _start_watchdog() -> None:
     _watchdog_task = loop.create_task(_watchdog_loop())
 
 
+def resume_watchdog() -> None:
+    """Re-arm the funnel-expiry watchdog after an app restart (it is
+    otherwise only started by ``start_funnel``).  No-op without a
+    running event loop."""
+    _start_watchdog()
+
+
 async def _watchdog_loop() -> None:
     """Every 60 s, mark expired reviews and tear down the funnel only
     when NO active reviews remain.
@@ -585,6 +646,7 @@ __all__ = [
     "reopen_review",
     "start_funnel",
     "stop_funnel",
+    "resume_watchdog",
     "prolong_funnel",
     "funnel_status",
     "get_machine_name",

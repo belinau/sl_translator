@@ -51,7 +51,11 @@ data/knowledge.db
 sl
 Feminist, Queer, Crip_ A Mapping of Theoretical Frameworks.md
 data/invoice templates/
-# Invoicing — personal data must never enter the repository
+# Personal data must never enter the repository: clients, invoices, the client
+# seed script (names, addresses, tax IDs, bank details) and everything under
+# data/, which includes manuscript excerpts in the extraction queues.
+.DS_Store
+scripts/seed_clients.py
 data/clients.db*
 data/invoices/
 data/invoice_templates/

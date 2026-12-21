@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
+from datetime import datetime, timezone
 import re
 import sys
 import unicodedata
@@ -41,6 +43,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import config
 from translate_core.entity_extraction._slug import _slugify
 
 
@@ -198,6 +201,21 @@ def pick_canonical(
 # Main
 # ---------------------------------------------------------------------------
 
+def _backup_live(sqlite_path: Path) -> Path:
+    """Consistent copy of the live SQLite graph before the first write."""
+    dest_dir = sqlite_path.parent / "backups"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = dest_dir / f"{Path(__file__).stem}-{stamp}.sqlite"
+    src = sqlite3.connect(sqlite_path)
+    try:
+        with sqlite3.connect(dest) as out:
+            src.backup(out)
+    finally:
+        src.close()
+    return dest
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Deduplicate safe agent duplicates in the knowledge graph",
@@ -210,13 +228,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    db_path = ROOT / "data" / "knowledge.db"
-    if not db_path.exists():
-        print(f"ERROR: {db_path} not found", file=sys.stderr)
+    from translate_core.knowledge_graph import KnowledgeGraph
+
+    live_path = config.KG_DB_PATH.with_suffix(".sqlite")
+    if not live_path.exists():
+        print(f"ERROR: live graph {live_path} not found", file=sys.stderr)
         return 1
 
-    print(f"Loading {db_path} …")
-    kg_data = json.loads(db_path.read_text(encoding="utf-8"))
+    print(f"Loading {live_path} …")
+    # Plan and apply both work on the live SQLite graph.
+    kg = KnowledgeGraph()
+    kg_data = {
+        "nodes": [{"id": nid, **d} for nid, d in kg.G.nodes(data=True)],
+        "edges": [{"source": u, "target": v, **d} for u, v, d in kg.G.edges(data=True)],
+    }
     agents = [n for n in kg_data["nodes"] if n.get("type") == "agent"]
     print(f"  Total agents: {len(agents)}")
 
@@ -265,10 +290,14 @@ def main(argv: list[str] | None = None) -> int:
         print("\nDRY RUN — no changes made. Re-run with --apply to merge.")
         return 0
 
-    # Apply merges using KnowledgeGraph
-    from translate_core.knowledge_graph import KnowledgeGraph
+    # Apply merges: back up the live graph first, abort on backup failure.
+    try:
+        backup_path = _backup_live(kg.sqlite_path)
+    except (sqlite3.Error, OSError) as e:
+        print(f"ERROR: backup failed, no changes made: {e}", file=sys.stderr)
+        return 1
+    print(f"  Backup written: {backup_path}")
 
-    kg = KnowledgeGraph(db_path)
     merged = 0
     for canonical, duplicate in merges:
         if kg.merge_agent_nodes(canonical, duplicate):
@@ -277,8 +306,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  WARNING: merge failed for {duplicate} → {canonical}")
 
     print(f"\n  Merged {merged} duplicate agents into their canonicals.")
-    kg.save()
-    print(f"  Saved {db_path}")
+    print(f"  Live graph: {kg.sqlite_path}")
 
     # Verify
     agents_after = [n for n in kg.G.nodes(data=True) if n[1].get("type") == "agent"]
